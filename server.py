@@ -42,6 +42,8 @@ GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 # Demo accounts + sample venues are created ONLY when this is "true" (local development)
 SEED_DEMO_DATA = os.environ.get("SEED_DEMO_DATA", "false").strip().lower() == "true"
+# Luxe partners + Journal articles (catalog content, no accounts or passwords) — on by default
+SEED_CATALOG = os.environ.get("SEED_CATALOG", "true").strip().lower() == "true"
 
 ALLOWED_ROLES = {"guest", "promoter", "venue_owner", "admin"}
 MEMBERSHIP_TIERS = {"free_girl", "trial_male", "member", "premium", "venue", "corporate"}
@@ -1156,6 +1158,9 @@ async def _startup():
         app.state.seed_task = asyncio.create_task(seed_all(db))
     else:
         logging.getLogger(__name__).info("SEED_DEMO_DATA is off — skipping demo data")
+        if SEED_CATALOG:
+            from services.seed import _seed_partners_and_articles  # local
+            app.state.catalog_task = asyncio.create_task(_seed_partners_and_articles(db))
     from routes.notify import reminder_loop  # local
 
     app.state.reminder_task = asyncio.create_task(reminder_loop())
@@ -1173,7 +1178,7 @@ async def _startup():
 @app.on_event("shutdown")
 async def _shutdown():
     for name in ("index_task", "feature_index_task", "seed_task", "reminder_task", "feedback_task",
-                 "night_task", "alerts_task"):
+                 "night_task", "alerts_task", "catalog_task"):
         task = getattr(app.state, name, None)
         if task:
             task.cancel()
