@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 RESEND_URL = "https://api.resend.com/emails"
 EMAIL_KEY = os.environ.get("RESEND_API_KEY", "")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "")  # e.g. no-reply@yourdomain.com (domain verified in Resend)
-EMAIL_FROM_NAME = os.environ.get("EMAIL_FROM_NAME", "Emergents")
+EMAIL_FROM_NAME = os.environ.get("EMAIL_FROM_NAME", "Nocturne")
 EMAIL_REPLY_TO = os.environ.get("EMAIL_REPLY_TO")
 
 _SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "is.gd", "cutt.ly", "goo.gl", "rebrand.ly")

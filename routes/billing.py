@@ -189,7 +189,6 @@ async def toggle_renewal(action: Literal["cancel", "resume"], user: UserDep):
 
 # ---------- Venue boosts ----------
 
-
 async def quote_boost(venue_id: str, plan: str, user: dict) -> dict:
     if plan not in BOOST_PLANS:
         raise HTTPException(400, "Pick a boost plan")

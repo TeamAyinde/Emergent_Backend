@@ -1,3 +1,4 @@
+import re
 """Journal (newsletter), luxury partners marketplace, member preferences, admin dashboard."""
 import csv
 import io
@@ -19,7 +20,8 @@ from server import (
 
 router = APIRouter(prefix="/api")
 
-PARTNER_CATEGORIES = {"hotel", "black_car", "limo", "mansion", "yacht", "jet", "helicopter", "exotic_car", "chef", "security"}
+PARTNER_CATEGORIES = {"hotel", "black_car", "limo", "mansion", "yacht", "jet", "helicopter", "exotic_car", "chef", "security", "fine_dining"}
+DINING_KINDS = {"fine_dining", "bakery", "desserts", "patisserie"}
 ARTICLE_CATEGORIES = {"nightlife", "travel", "luxury"}
 VENUE_FEE = 99.0
 AdminDep = Annotated[dict, Depends(require_roles("admin"))]
@@ -44,6 +46,10 @@ class PartnerOut(BaseModel):
     rating: float
     public_price: float = 0.0
     min_level: str = "bronze"
+    kind: Optional[str] = None  # fine_dining | bakery | desserts | patisserie (Fine Cuisine & Luxe Eateries)
+    country: Optional[str] = None
+    accolade: Optional[str] = None  # e.g. "3 Michelin stars"
+    menu: Optional[list] = None  # pickup menu [{id, name, price}] for bakeries/patisseries
 
 
 class PartnerBookingIn(BaseModel):
@@ -122,16 +128,25 @@ async def update_prefs(body: PrefsIn, user: UserDep):
 # ---------- Partners ----------
 
 @router.get("/partners", response_model=List[PartnerOut])
-async def list_partners(category: Optional[str] = None):
+async def list_partners(category: Optional[str] = None, kind: Optional[str] = None, q: Optional[str] = None):
     if category and category not in PARTNER_CATEGORIES:
         raise HTTPException(400, "Unknown category")
-    filt = {"category": category} if category else {}
+    if kind and kind not in DINING_KINDS:
+        raise HTTPException(400, "Unknown kind")
+    filt: dict = {"retired": {"$ne": True}}
+    if category:
+        filt["category"] = category
+    if kind:
+        filt["kind"] = kind
+    if q:  # city, state or country search ("Paris", "Japan", "New York")
+        rx = {"$regex": re.escape(q.strip()[:60]), "$options": "i"}
+        filt["$or"] = [{"city": rx}, {"country": rx}, {"name": rx}, {"state": rx}]
     return [PartnerOut(**p) async for p in db.partners.find(filt, {"_id": 0}).sort("rating", DESCENDING)]
 
 
 @router.get("/partners/{pid}", response_model=PartnerOut)
 async def get_partner(pid: str):
-    p = await db.partners.find_one({"id": pid}, {"_id": 0})
+    p = await db.partners.find_one({"id": pid, "retired": {"$ne": True}}, {"_id": 0})
     if not p:
         raise HTTPException(404, "Partner not found")
     return PartnerOut(**p)
@@ -139,7 +154,7 @@ async def get_partner(pid: str):
 
 @router.post("/partner-bookings", response_model=PartnerBookingOut, status_code=201)
 async def request_partner_booking(body: PartnerBookingIn, user: UserDep):
-    p = await db.partners.find_one({"id": body.partner_id}, {"_id": 0})
+    p = await db.partners.find_one({"id": body.partner_id, "retired": {"$ne": True}}, {"_id": 0})
     if not p:
         raise HTTPException(404, "Partner not found")
     d = body.date if body.date.tzinfo else body.date.replace(tzinfo=timezone.utc)
@@ -229,7 +244,7 @@ async def draft_article(body: DraftIn, user: AdminDep):
 
     client = AsyncAnthropic(api_key=api_key)
     system = (
-        "You are the editor of Emergents Journal, a members-only newsletter about nightlife, "
+        "You are the editor of Nocturne Journal, a members-only newsletter about nightlife, "
         "travel and the luxury lifestyle in California and beyond. Write vivid, confident, "
         "upscale copy. Output plain text only (no markdown symbols like # or *). "
         "First line: the article title. Second line: a one-sentence summary. "
@@ -293,6 +308,77 @@ async def export_members(_: AdminDep):
         w.writerow([_cell(v) for v in [u["full_name"], u["email"], u.get("phone") or "", u.get("city") or "", u["role"],
                     user_level(u), u["membership_tier"], u.get("marketing_opt_in_at") or "", u.get("created_at") or ""]])
     return PlainTextResponse(buf.getvalue(), media_type="text/csv")
+
+
+# ---------- Admin: manage Luxe partners ----------
+
+PRICE_UNITS = {"night", "hour", "day", "seat"}
+
+
+class PartnerIn(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    category: str
+    city: str = Field(min_length=2, max_length=60)
+    image_url: str = Field(max_length=500)
+    description: str = Field(min_length=10, max_length=600)
+    base_price: float = Field(gt=0, le=1_000_000)
+    public_price: float = Field(default=0.0, ge=0, le=1_000_000)
+    price_unit: str = "hour"
+    rating: float = Field(default=5.0, ge=0, le=5)
+    min_level: str = "bronze"
+    kind: Optional[str] = None  # Fine Cuisine only: fine_dining | bakery | desserts | patisserie
+    country: Optional[str] = Field(default=None, max_length=60)
+    accolade: Optional[str] = Field(default=None, max_length=80)
+
+
+def _check_partner(body: PartnerIn):
+    if body.category not in PARTNER_CATEGORIES:
+        raise HTTPException(400, "Unknown category")
+    if body.price_unit not in PRICE_UNITS:
+        raise HTTPException(400, "Price unit must be night, hour, day or seat")
+    if body.min_level not in LEVEL_RANK:
+        raise HTTPException(400, "Level must be bronze, silver or gold")
+    if not body.image_url.strip().startswith("https://"):
+        raise HTTPException(400, "Image must be an https link")
+    if body.category == "fine_dining" and body.kind not in DINING_KINDS:
+        raise HTTPException(400, "Choose fine dining, bakery, desserts or patisserie")
+
+
+def _clean_partner(body: PartnerIn) -> dict:
+    d = body.model_dump()
+    for k in ("name", "city", "description", "image_url", "country", "accolade"):
+        if isinstance(d.get(k), str):
+            d[k] = d[k].strip() or None if k in ("country", "accolade") else d[k].strip()
+    if d["category"] != "fine_dining":
+        d["kind"] = None
+    return d
+
+
+@router.post("/admin/partners", response_model=PartnerOut, status_code=201)
+async def create_partner(body: PartnerIn, _: AdminDep):
+    _check_partner(body)
+    doc = {"id": str(uuid.uuid4()), **_clean_partner(body), "created_at": datetime.now(timezone.utc)}
+    await db.partners.insert_one(doc)
+    doc.pop("_id", None)
+    return PartnerOut(**doc)
+
+
+@router.put("/admin/partners/{pid}", response_model=PartnerOut)
+async def update_partner(pid: str, body: PartnerIn, _: AdminDep):
+    _check_partner(body)
+    res = await db.partners.update_one({"id": pid, "retired": {"$ne": True}}, {"$set": _clean_partner(body)})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Partner not found")
+    return PartnerOut(**(await db.partners.find_one({"id": pid}, {"_id": 0})))
+
+
+@router.delete("/admin/partners/{pid}", status_code=204)
+async def delete_partner(pid: str, _: AdminDep):
+    # Soft delete: hidden from members, kept so past bookings and pickups still resolve.
+    res = await db.partners.update_one({"id": pid, "retired": {"$ne": True}},
+                                       {"$set": {"retired": True, "retired_at": datetime.now(timezone.utc)}})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Partner not found")
 
 
 @router.get("/admin/partner-bookings", response_model=List[PartnerBookingOut])

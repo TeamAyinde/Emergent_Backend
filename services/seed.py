@@ -117,10 +117,19 @@ def _event_image(i: int) -> str:
 
 
 async def _seed_core(db):
+    import os
+
+    # The admin password comes from the ADMIN_PASSWORD secret when set (a strong private one in the live app);
+    # changing the secret rotates the admin's password on the next start.
+    admin_pw = os.environ.get("ADMIN_PASSWORD")
     # Users
     for u in TEST_USERS:
+        if u["role"] == "admin" and admin_pw:
+            u = {**u, "password": admin_pw}
         existing = await db.users.find_one({"email": u["email"]})
         if existing:
+            if u["role"] == "admin" and admin_pw and not bcrypt.checkpw(admin_pw.encode(), (existing.get("password_hash") or "").encode() or b"x"):
+                await db.users.update_one({"id": existing["id"]}, {"$set": {"password_hash": _hash(admin_pw)}})
             continue
         doc = {
             "id": str(uuid.uuid4()),
@@ -214,6 +223,49 @@ PARTNERS = [
      "Licensed, discreet security for VIPs, events and nights out. Armed and unarmed teams."),
 ]
 
+IMG = U + "photo-{}?w=1200&q=80"
+DINING = [
+    # (name, kind, city, country, per-seat member rate, public rate, rating, min level, image id, accolade, description)
+    ("Le Bernardin", "fine_dining", "New York", "USA", 325, 375, 4.9, "silver", "1414235077428-338989a2e8c0", "3 Michelin stars",
+     "Eric Ripert's temple to seafood in Midtown. Chef's tasting menu with wine pairing on request."),
+    ("Atelier Crenn", "fine_dining", "San Francisco", "USA", 395, 450, 4.9, "gold", "1559339352-11d035aa65de", "3 Michelin stars",
+     "Dominique Crenn's poetic tasting menu, served as a series of verses."),
+    ("Providence", "fine_dining", "Los Angeles", "USA", 295, 340, 4.8, "silver", "1551218808-94e220e084d2", "2 Michelin stars",
+     "Sustainable seafood tasting menus on Melrose. Private dining room for 14."),
+    ("Guy Savoy", "fine_dining", "Paris", "France", 520, 600, 4.9, "gold", "1600891964092-4316c288032e", "3 Michelin stars",
+     "Classic French haute cuisine in the Monnaie de Paris overlooking the Seine."),
+    ("Sukiyabashi Jiro", "fine_dining", "Tokyo", "Japan", 380, 440, 4.9, "gold", "1579871494447-9811cf80d66c", "Legendary omakase",
+     "Ten-seat sushi counter. Members' concierge requests seats up to two months ahead."),
+    ("Gaggan Anand", "fine_dining", "Bangkok", "Thailand", 280, 320, 4.8, "silver", "1546833999-b9f581a1996d", "World's 50 Best",
+     "Progressive Indian tasting menu told in emojis — 22 courses of surprise."),
+    ("Ladurée Champs-Élysées", "patisserie", "Paris", "France", 45, 55, 4.7, "bronze", "1558326567-98ae2405596b", "Since 1862",
+     "The original macaron salon. Members get a reserved table for afternoon tea."),
+    ("Pierre Hermé", "patisserie", "Paris", "France", 40, 48, 4.8, "bronze", "1486427944299-d1955d23e34d", "Picasso of Pastry",
+     "Signature Ispahan and seasonal macarons. Private tasting for groups up to 8."),
+    ("Dominique Ansel Bakery", "bakery", "New York", "USA", 30, 36, 4.7, "bronze", "1509440159596-0249088772ff", "Home of the Cronut®",
+     "SoHo bakery behind the Cronut®. Members skip the morning line with a pickup slot."),
+    ("Tartine Bakery", "bakery", "San Francisco", "USA", 25, 30, 4.7, "bronze", "1555507036-ab1f4038808a", "Iconic country loaf",
+     "Mission District bakery famed for its country bread and morning buns."),
+    ("Dalloyau", "desserts", "Paris", "France", 35, 42, 4.6, "bronze", "1551024601-bec78aea704b", "Since 1682",
+     "Royal pâtissier since Louis XIV — opera cake, chocolates and a tea salon."),
+    ("Sadelle's Dessert Room", "desserts", "Las Vegas", "USA", 40, 50, 4.6, "bronze", "1563805042-7684c019e1cb", "Bellagio",
+     "Towering cakes and sundaes in the Bellagio — perfect after-party sweet stop."),
+]
+MENUS = {
+    "patisserie": [("Box of 6 macarons", 24), ("Box of 12 macarons", 45), ("Croissant", 5), ("Signature gâteau slice", 12)],
+    "bakery": [("Signature pastry", 8), ("Country loaf", 12), ("Morning bun", 6), ("Box of 6 cookies", 18)],
+    "desserts": [("Opera cake slice", 11), ("Chocolate box (9)", 28), ("Sundae for two", 22), ("Tart of the day", 9)],
+}
+RESTAURANT_ADDRESSES = {'Nobu Malibu': '22706 Pacific Coast Hwy, Malibu, CA 90265', 'Catch LA': '8715 Melrose Ave, West Hollywood, CA 90069', 'Bestia': '2121 E 7th Pl, Los Angeles, CA 90021', "Mastro's Steakhouse": '246 N Canon Dr, Beverly Hills, CA 90210'}
+RESTAURANTS = [
+    # (name, city, cuisine, rating, price, image id, description)
+    ("Nobu Malibu", "Malibu", "Japanese", 4.8, "$$$$", "1579871494447-9811cf80d66c", "Oceanfront sushi and the iconic black cod miso. Health grade A."),
+    ("Catch LA", "West Hollywood", "Seafood", 4.6, "$$$", "1559339352-11d035aa65de", "Rooftop seafood and cocktails before the clubs. Health grade A."),
+    ("Bestia", "Los Angeles", "Italian", 4.7, "$$$", "1551218808-94e220e084d2", "Arts District Italian with house-made pastas and charcuterie. Health grade A."),
+    ("Mastro's Steakhouse", "Beverly Hills", "Steakhouse", 4.7, "$$$$", "1600891964092-4316c288032e", "Prime steaks, seafood towers and live piano. Health grade A."),
+]
+
+
 VENUE_LEVELS = {"Club Noire": "gold", "The Golden Hour": "gold", "Velvet Sky Rooftop": "silver", "Riviera Supperclub": "silver"}
 
 EXTRA_VENUES = [
@@ -244,6 +296,43 @@ ARTICLES = [
 
 async def _seed_partners_and_articles(db):
     now = datetime.now(timezone.utc)
+    for (name, kind, city, country, rate, public, rating, lvl, img, acc, desc) in DINING:
+        await db.partners.update_one(
+            {"name": name},
+            {"$setOnInsert": {"id": str(uuid.uuid4()), "name": name, "created_at": now, "category": "fine_dining", "kind": kind,
+                              "city": city, "country": country, "base_price": rate, "public_price": public, "price_unit": "seat",
+                              "rating": rating, "min_level": lvl, "image_url": IMG.format(img), "accolade": acc, "description": desc}},
+            upsert=True)
+    # Luxe partners in Southern California get their country/state so country & state search finds them
+    await db.partners.update_many({"country": {"$in": [None, ""]}, "city": {"$in": ["Santa Monica", "Los Angeles", "Hollywood Hills", "Van Nuys",
+                                  "Beverly Hills", "Marina del Rey", "West Hollywood", "Malibu", "Newport Beach"]}},
+                                  {"$set": {"country": "USA", "state": "CA"}})
+    # demo host keeps a complimentary VIP business plan so the demo always works
+    demo = await db.users.find_one_and_update({"email": "venue@nocturne.app", "biz_comp": {"$ne": True}}, {"$set": {"biz_comp": True}})
+    if demo:
+        from routes.business import apply_owner_plan  # noqa: E402
+
+        await apply_owner_plan(demo["id"], "vip")
+    zips = {"Los Angeles": "90028", "West Hollywood": "90069", "Malibu": "90265", "Beverly Hills": "90210", "Hollywood": "90028",
+            "Las Vegas": "89109", "Miami": "33139", "New York": "10013", "San Francisco": "94103", "Santa Monica": "90401"}
+    for city, z in zips.items():  # starter ZIPs so ZIP search works out of the box (owners can edit theirs)
+        await db.venues.update_many({"city": city, "zip": {"$in": [None, ""]}}, {"$set": {"zip": z}})
+    for name, address in RESTAURANT_ADDRESSES.items():
+        await db.venues.update_many({"name": name, "address": {"$in": [None, ""]}}, {"$set": {"address": address}})
+    for kind, items in MENUS.items():  # starter pickup menus (shops can edit theirs)
+        menu = [{"id": f"m{i}", "name": n, "price": float(p)} for i, (n, p) in enumerate(items)]
+        await db.partners.update_many({"category": "fine_dining", "kind": kind, "menu": {"$exists": False}}, {"$set": {"menu": menu}})
+    box = {"patisserie": ("Party box · 24 macarons", 85.0), "bakery": ("Party box · 12 pastries", 60.0), "desserts": ("Party box · dessert tower", 95.0)}
+    for kind, (n, price) in box.items():  # one party-box add-on per shop for club table nights
+        await db.partners.update_many({"category": "fine_dining", "kind": kind, "menu": {"$exists": True}, "menu.party_box": {"$ne": True}},
+                                      {"$push": {"menu": {"id": "box", "name": n, "price": price, "party_box": True}}})
+    for (name, city, cuisine, rating, price, img, desc) in RESTAURANTS:
+        await db.venues.update_one(
+            {"name": name},
+            {"$setOnInsert": {"id": str(uuid.uuid4()), "name": name, "city": city, "state": "CA", "category": "Restaurant", "cuisine": cuisine,
+                              "health_grade": "A", "grade_verified": True, "rating": rating, "price_range": price, "image_url": IMG.format(img),
+                              "description": desc, "min_level": "bronze", "created_at": now}},
+            upsert=True)
     for (name, cat, city, rate, public, unit, rating, lvl, img, desc) in PARTNERS:
         await db.partners.update_one(
             {"name": name},
@@ -252,13 +341,38 @@ async def _seed_partners_and_articles(db):
              "$setOnInsert": {"id": str(uuid.uuid4()), "name": name, "created_at": now}},
             upsert=True,
         )
-    await db.partners.delete_many({"name": {"$in": ["Newport Luxe Yachts", "Marina del Rey Yacht Club Charters"]}})
+    # retired listings are hidden (soft delete), never removed
+    await db.partners.update_many({"name": {"$in": ["Newport Luxe Yachts", "Marina del Rey Yacht Club Charters"]}}, {"$set": {"retired": True}})
     for i, a in enumerate(ARTICLES):
         if not await db.articles.find_one({"title": a["title"]}):
             await db.articles.insert_one({
                 "id": str(uuid.uuid4()), **a, "published": True,
                 "created_at": now - timedelta(days=i),
             })
+
+
+CATALOG_SEED_MARKER = "catalog_seed_v1"
+
+
+async def seed_catalog(db):
+    """Production starter content: the sample Luxe partners + Journal articles. Runs once per database,
+    then admins own the list (edits and removals are never undone). Real restaurant names (DINING,
+    RESTAURANTS) are NOT seeded here: they are demo data only and must not be shown as bookable partners."""
+    if await db.meta.find_one({"_id": CATALOG_SEED_MARKER}):
+        return
+    now = datetime.now(timezone.utc)
+    for (name, cat, city, rate, public, unit, rating, lvl, img, desc) in PARTNERS:
+        await db.partners.update_one(
+            {"name": name},
+            {"$setOnInsert": {"id": str(uuid.uuid4()), "name": name, "created_at": now, "category": cat, "city": city,
+                              "base_price": rate, "public_price": public, "price_unit": unit, "rating": rating,
+                              "min_level": lvl, "image_url": img, "description": desc}},
+            upsert=True,
+        )
+    for i, a in enumerate(ARTICLES):
+        if not await db.articles.find_one({"title": a["title"]}):
+            await db.articles.insert_one({"id": str(uuid.uuid4()), **a, "published": True, "created_at": now - timedelta(days=i)})
+    await db.meta.update_one({"_id": CATALOG_SEED_MARKER}, {"$set": {"at": now}}, upsert=True)
 
 
 async def _apply_levels(db):
@@ -279,14 +393,16 @@ async def _apply_host_features(db):
     if owner:
         await db.venues.update_many({"name": {"$in": ["Mirage Lounge", "Club Noire", "Harbor House", "The Ember Room"]}},
                                     {"$set": {"owner_id": owner["id"]}})
-    async for e in db.events.find({"tables": {"$exists": False}}, {"_id": 0}):
+    # demo touches apply only to seeded parties (hosts' own parties carry created_by) — never real events
+    seeded = {"created_by": {"$exists": False}}
+    async for e in db.events.find({"tables": {"$exists": False}, **seeded}, {"_id": 0}):
         await db.events.update_one({"id": e["id"]}, {"$set": {
             "tables": make_tables(max(300.0, e["price"] * 10), e.get("min_level", "bronze")), "has_tables": True,
             "capacity": 150, "approval_required": False, "plus_one_limit": 3, "guest_list_visible": True,
         }})
     # Demo: one approval-only event (Industry Fridays) and one near sold out event (Rooftop Reverie)
-    await db.events.update_many({"title": "Industry Fridays"}, {"$set": {"approval_required": True}})
-    await db.events.update_many({"title": "Rooftop Reverie", "capacity": 150}, {"$set": {"capacity": 2}})
+    await db.events.update_many({"title": "Industry Fridays", **seeded}, {"$set": {"approval_required": True}})
+    await db.events.update_many({"title": "Rooftop Reverie", "capacity": 150, **seeded}, {"$set": {"capacity": 2}})
 
 
 PERKS = [
@@ -315,3 +431,45 @@ async def seed_all(db):
     await _seed_core(db)
     await _apply_levels(db)
     await _apply_host_features(db)
+    await _seed_sections(db)
+
+
+SECTION_EVENTS = [
+    # (title, section tag, days ahead, hour, price, image index, description)
+    ("After Dark: 2AM–6AM Sessions", "Afterhours", 2, 2, 30, 1, "The night doesn't end at last call. Underground house & techno until sunrise."),
+    ("The Official Afterparty", "Afterparties", 3, 1, 25, 2, "Where the artists and VIPs go after the show. Limited capacity."),
+    ("Golden Hour Lounge Night", "Bars & Lounges", 1, 19, 0, 3, "Craft cocktails, live jazz and half-price bottles 7–9pm."),
+    ("Ladies Night: Free Before Midnight", "Ladies Free Guest List", 4, 22, 40, 4, "Ladies on the list get in free all night. Guys welcome with ticket."),
+    ("Rooftop White Party", "Special Events", 6, 20, 75, 5, "All-white dress code, sunset DJ set and fireworks over the city."),
+]
+
+
+async def _seed_sections(db):
+    """Sample events for each section + one security provider, so every section has something on day one."""
+    venues = await db.venues.find({"id": {"$not": {"$regex": "^TEST_"}}, "category": {"$ne": "Private Security"}},
+                                  {"_id": 0}).limit(5).to_list(5)
+    now = datetime.now(timezone.utc)
+    for i, (title, tag, days, hour, price, img, desc) in enumerate(SECTION_EVENTS):
+        old = await db.events.find_one({"title": title, "created_by": None}, {"_id": 0, "id": 1, "date": 1})
+        if old:  # keep sample section events upcoming: roll a finished one forward by whole weeks
+            d = old["date"] if old["date"].tzinfo else old["date"].replace(tzinfo=timezone.utc)
+            if d < now - timedelta(hours=12):
+                weeks = ((now - d).days // 7) + 1
+                await db.events.update_one({"id": old["id"]}, {"$set": {"date": d + timedelta(weeks=weeks), "summary_sent": False}})
+            continue
+        if not venues:
+            continue
+        v = venues[i % len(venues)]
+        date = (now + timedelta(days=days)).replace(hour=hour, minute=0, second=0, microsecond=0)
+        await db.events.insert_one({
+            "id": str(uuid.uuid4()), "title": title, "venue_id": v["id"], "venue_name": v["name"], "city": v["city"], "date": date,
+            "price": price, "image_url": _event_image(img), "description": desc, "tags": [tag, "DJ"], "tickets_sold": 0,
+            "min_level": "bronze", "capacity": 200, "created_at": now})
+    if not await db.venues.find_one({"category": "Private Security"}, {"_id": 1}):
+        owner = await db.users.find_one({"email": "venue@nocturne.app"}, {"_id": 0, "id": 1})
+        await db.venues.insert_one({
+            "id": str(uuid.uuid4()), "name": "Sentinel Executive Protection", "city": "Los Angeles", "state": "CA",
+            "category": "Private Security", "image_url": U + "photo-1557597774-9d273605dfa9?w=1200&q=80", "rating": 4.9,
+            "price_range": "$$$", "description": "Licensed unarmed and armed guards for venues, private parties and VIP escort.",
+            "min_level": "bronze", "owner_id": (owner or {}).get("id"), "phone": "+1 (310) 555-0142",
+            "email": "bookings@sentinel.example", "created_at": now})

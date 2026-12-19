@@ -29,3 +29,4 @@ pillow==13.0.0
 tzdata==2026.6
 python-multipart==0.0.33
 anthropic>=0.40.0
+cryptography>=42

@@ -215,7 +215,17 @@ async def _monthly() -> int:
 
 async def alerts_loop() -> None:
     while True:
-        for job in (send_waitlist_spots, send_table_offers, send_promoter_recap, send_night_summaries, _monthly):
+        from routes.social import (send_auto_party_posts, send_birthday_reminders, send_first_party_nudges,  # noqa: E402
+                                   send_gift_day_reminders, send_host_digest, send_reward_reminders)
+        from routes.dining import (release_unpaid_deposits, release_unpaid_pickups, send_dinner_review_asks,  # noqa: E402
+                                   send_dinner_reminders)
+        from routes.business import roll_early_discounts  # noqa: E402
+
+        for job in (send_waitlist_spots, send_table_offers, send_promoter_recap, send_night_summaries, _monthly, send_birthday_reminders,
+                    send_host_digest, send_reward_reminders, send_auto_party_posts,
+                    send_first_party_nudges, send_gift_day_reminders,
+                    send_dinner_reminders, send_dinner_review_asks, release_unpaid_pickups, release_unpaid_deposits,
+                    roll_early_discounts):
             try:
                 await job()
             except Exception:

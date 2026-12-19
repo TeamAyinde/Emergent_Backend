@@ -49,6 +49,19 @@ class GuestHit(BaseModel):
     vip: bool = False
     vip_note: Optional[str] = None
     user_id: Optional[str] = None  # owners/admins only (to flag VIPs)
+    photo_url: Optional[str] = None  # profile card for recognition at the door
+    bio: Optional[str] = None
+    city: Optional[str] = None
+    ladies: bool = False
+    ladies_free: bool = False  # free ladies' spot: door must check ID
+    note: Optional[str] = None  # private recognition note for this venue
+    visits: int = 0  # earlier check-ins at this venue
+    spend: Optional[float] = None  # owners/admins only: tickets + tables at this venue
+    favorite_table: Optional[str] = None
+    birthday_soon: bool = False  # birthday within 3 days of this night
+    birthday_perk: Optional[str] = None  # bottle | entry, once offered
+    reward: Optional[str] = None  # unused regulars reward at this venue: entry | drink
+    last_visit: Optional[datetime] = None
 
 
 class LiveOut(BaseModel):
@@ -187,8 +200,23 @@ async def search_guests(eid: str, user: UserDep, q: str = ""):
     ev = await db.events.find_one({"id": eid}, {"_id": 0, "venue_id": 1})
     tickets = await db.tickets.find({"event_id": eid}, {"_id": 0}).to_list(None)
     vips = await vip_ids((ev or {}).get("venue_id"), list({t["user_id"] for t in tickets}))
+    from routes.hostedit import notes_for  # noqa: E402
+
+    notes = await notes_for((ev or {}).get("venue_id"), list({t["user_id"] for t in tickets}))
+    from routes.hostedit import visits_for  # noqa: E402
+
+    visits = await visits_for((ev or {}).get("venue_id"), list({t["user_id"] for t in tickets}), eid)
+    from routes.hostedit import spend_for  # noqa: E402
+    from routes.social import birthday_near  # noqa: E402
+
+    night = await db.events.find_one({"id": eid}, {"_id": 0, "date": 1})
+    from routes.social import rewards_for  # noqa: E402
+
+    rewards = await rewards_for((ev or {}).get("venue_id"), list({t["user_id"] for t in tickets}))
+
+    spend = {} if staff_only else await spend_for((ev or {}).get("venue_id"), list({t["user_id"] for t in tickets}))
     users = {u["id"]: u async for u in db.users.find({"id": {"$in": list({t["user_id"] for t in tickets})}},
-                                                     {"_id": 0, "id": 1, "full_name": 1, "email": 1})}
+                                                     {"_id": 0, "id": 1, "full_name": 1, "email": 1, "photo_url": 1, "bio": 1, "ladies": 1, "membership_tier": 1, "city": 1, "birthday": 1})}
     out = []
     for t in tickets:
         u = users.get(t["user_id"], {})
@@ -201,7 +229,14 @@ async def search_guests(eid: str, user: UserDep, q: str = ""):
         out.append(GuestHit(ticket_id=t["id"], name=name, email=email, quantity=t["quantity"],
                             checked_in=bool(t.get("checked_in")), checked_in_at=t.get("checked_in_at"),
                             vip=t["user_id"] in vips, vip_note=vips.get(t["user_id"]),
-                            user_id=None if staff_only else t["user_id"]))
+                            user_id=None if staff_only else t["user_id"], photo_url=u.get("photo_url"), bio=u.get("bio"),
+                            ladies=bool(u.get("ladies")), city=u.get("city"),
+                            ladies_free=bool(t.get("ladies_free")), note=notes.get(t["user_id"]),
+                            visits=visits.get(t["user_id"], (0, None))[0], last_visit=visits.get(t["user_id"], (0, None))[1],
+                            spend=spend.get(t["user_id"], {}).get("total") if not staff_only else None,
+                            favorite_table=spend.get(t["user_id"], {}).get("table"),
+                            birthday_soon=birthday_near(u.get("birthday"), night["date"]),
+                            birthday_perk=(t.get("birthday_perk") or {}).get("perk"), reward=rewards.get(t["user_id"])))
         if len(out) >= 25:
             break
     return sorted(out, key=lambda g: (g.checked_in, not g.vip, g.name.lower()))

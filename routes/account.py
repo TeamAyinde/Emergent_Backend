@@ -20,6 +20,7 @@ OWNED = {
     "payment_transactions": "user_id", "membership_payments": "user_id", "receipts": "user_id", "gifts": "buyer_id",
     "partner_bookings": "user_id", "feedback": "user_id", "points_ledger": "user_id", "perk_claims": "user_id",
     "withdrawals": "user_id", "support_reports": "user_id", "concierge_messages": "member_id", "concierge_threads": "member_id",
+    "saved_events": "user_id",
 }
 PRIVATE_USER_FIELDS = ("_id", "password_hash")
 
@@ -58,7 +59,7 @@ async def delete_my_account(body: DeleteIn, user: UserDep):
 
     await cancel_subscription_now(user)  # stop future membership charges
     # personal conversations, reports and points: removed
-    for coll in ("concierge_messages", "concierge_threads", "support_reports", "points_ledger", "perk_claims"):
+    for coll in ("concierge_messages", "concierge_threads", "support_reports", "points_ledger", "perk_claims", "saved_events"):
         await db[coll].delete_many({OWNED[coll]: uid})
     await db.event_requests.update_many({"user_id": uid, "status": "pending"}, {"$set": {"status": "cancelled"}})
     await db.door_staff.update_many({"user_id": uid}, {"$set": {"active": False, "removed_at": datetime.now(timezone.utc),

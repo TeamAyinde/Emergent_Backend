@@ -83,6 +83,31 @@ async def _award_last_month() -> Optional[dict]:
     return award
 
 
+BADGE_MONTHS = 6
+BADGE_LABELS = {1: "Top Promoter", 2: "Runner-up Promoter", 3: "Top 3 Promoter"}
+
+
+async def promoter_badges(uid: str) -> List[dict]:
+    """Top-3 finishes in the last 6 completed months (cached per month; completed months never change)."""
+    first = _now().replace(day=1)
+    out = []
+    for i in range(1, BADGE_MONTHS + 1):
+        m = (first - timedelta(days=1)).replace(day=1)
+        first = m
+        key = m.strftime("%Y-%m")
+        row = await db.promoter_badges.find_one({"_id": key})
+        if not row:
+            row = {"_id": key, "top": [e.user_id for e in await _rank(key, 3)]}
+            try:
+                await db.promoter_badges.insert_one(row)
+            except DuplicateKeyError:
+                pass
+        if uid in row["top"]:
+            rank = row["top"].index(uid) + 1
+            out.append({"month": key, "rank": rank, "label": f"{BADGE_LABELS[rank]} · {m.strftime('%b %Y')}"})
+    return out
+
+
 @router.get("/promoter/leaderboard/monthly", response_model=MonthlyBoard)
 async def monthly_leaderboard():
     winner = await _award_last_month()

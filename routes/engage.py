@@ -19,7 +19,7 @@ router = APIRouter(prefix="/api")
 log = logging.getLogger("engage")
 UserDep = Annotated[dict, Depends(current_user)]
 BRAND = escape(EMAIL_FROM_NAME)
-PREF_KEYS = ("reminders", "receipts", "feedback", "offers", "recap", "summary", "monthly")  # newsletter = marketing_opt_in
+PREF_KEYS = ("reminders", "receipts", "feedback", "offers", "recap", "summary", "monthly", "payouts")  # newsletter = marketing_opt_in
 FEEDBACK_POINTS = 50
 WINBACK_PCT = 30
 FEEDBACK_EVERY_S = 1800
@@ -48,6 +48,7 @@ class EmailPrefs(BaseModel):
     recap: bool = True  # promoters: Monday recap email
     summary: bool = True  # venue owners: morning-after night summary
     monthly: bool = True  # venue owners: monthly venue report
+    payouts: bool = True  # promoters: payout statement / bank reminder
     newsletter: bool = False
 
 
@@ -58,6 +59,7 @@ class EmailPrefsIn(BaseModel):
     offers: Optional[bool] = None
     recap: Optional[bool] = None
     summary: Optional[bool] = None
+    payouts: Optional[bool] = None
     monthly: Optional[bool] = None
     newsletter: Optional[bool] = None
 
@@ -219,7 +221,7 @@ async def host_feedback(user: Annotated[dict, Depends(require_roles("venue_owner
         "average": round(agg[0]["avg"], 1) if agg else None, "count": agg[0]["n"] if agg else 0,
         "items": [{"id": r["ticket_id"], "event_title": r.get("event_title", ""), "rating": r["rating"],
                    "comment": r.get("comment"), "guest": (r.get("user_name") or "Guest").split(" ")[0],
-                   "created_at": r["created_at"]} for r in rows],
+                   "created_at": r["created_at"], "reply": r.get("reply")} for r in rows],
     }
 
 

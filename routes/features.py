@@ -210,6 +210,10 @@ async def save_table(eid: str, tid: str, party_size: int, user: dict, payment_se
         raise HTTPException(409, "Someone just booked this table — pick another")
     await record_venue_share(ev.get("venue_id"), table["min_spend"], "table", doc["id"])
     await award_points(user, doc["total"], f"Table {tid} · {ev['title']}")
+    from routes.community import on_table_booked  # noqa: E402
+    from routes.notify import background  # noqa: E402
+
+    background(on_table_booked({**doc, "min_spend": table["min_spend"]}, ev))
     push(host_ids(ev), "New table booking",
          f"{user['full_name']} · Table {tid} ({table['section']}) · party of {party_size} · {ev['title']}",
          f"/host/event/{eid}", key=f"table-{doc['id']}")
@@ -365,14 +369,20 @@ async def host_venues(user: HostDep):
 
 @router.post("/host/venues", response_model=VenueOut, status_code=201)
 async def create_venue(body: VenueIn, user: HostDep):
+    from routes.business import apply_owner_plan, check_venue_limit  # noqa: E402
+
+    await check_venue_limit(user)
     if not body.image_url.startswith("https://"):
         raise HTTPException(400, "Image must be an https link")
     doc = {
-        "id": str(uuid.uuid4()), **body.model_dump(), "state": "CA", "rating": 5.0,
+        "id": str(uuid.uuid4()), **body.model_dump(), "state": "", "rating": 5.0,
         "min_level": "bronze", "owner_id": user["id"], "created_at": _now(),
     }
     await db.venues.insert_one(doc)
     doc.pop("_id", None)
+    if user["role"] == "venue_owner":
+        await apply_owner_plan(user["id"], "vip" if user.get("biz_comp") else user.get("biz_plan"))
+        doc = await db.venues.find_one({"id": doc["id"]}, {"_id": 0})
     return VenueOut(**doc)
 
 

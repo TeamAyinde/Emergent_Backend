@@ -12,7 +12,7 @@ from typing import Annotated, List, Optional
 import bcrypt
 import jwt
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, ValidationError
@@ -37,7 +37,7 @@ PUBLIC_API_URL = os.environ.get("PUBLIC_API_URL", "").rstrip("/")
 CORS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 # Mobile deep-link schemes the API may redirect back to (payments, Google sign-in)
 APP_SCHEME = os.environ.get("APP_SCHEME", "emergents").strip().rstrip(":/")
-APP_SCHEMES = tuple(dict.fromkeys(["exp://", "exps://", f"{APP_SCHEME}://"]))
+APP_SCHEMES = tuple(dict.fromkeys(["exp://", "exps://", f"{APP_SCHEME}://", "frontend://", "emergents://"]))
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 # Demo accounts + sample venues are created ONLY when this is "true" (local development)
@@ -126,6 +126,7 @@ class RegisterIn(BaseModel):
     city: Optional[str] = Field(default=None, max_length=60)
     marketing_opt_in: bool = True
     invite_code: Optional[str] = Field(default=None, max_length=20)  # a friend's referral code
+    ladies: bool = False  # self-declared for ladies' free guest lists (ID checked at the door)
 
 
 class LoginIn(BaseModel):
@@ -134,6 +135,7 @@ class LoginIn(BaseModel):
 
 
 class UserOut(BaseModel):
+    biz_active: bool = True  # venue owners: has a business plan
     id: str
     email: EmailStr
     full_name: str
@@ -150,7 +152,9 @@ class UserOut(BaseModel):
     marketing_opt_in: bool = False
     phone: Optional[str] = None
     city: Optional[str] = None
-    venue_application: Optional[str] = None  # "pending" | "rejected" while a venue-owner signup awaits review
+    ladies: bool = False
+    bio: Optional[str] = None
+    photo_url: Optional[str] = None
 
 
 class TokenOut(BaseModel):
@@ -174,9 +178,32 @@ class VenueOut(BaseModel):
     featured: bool = False
     guest_rating: Optional[float] = None  # average of post-event feedback
     guest_rating_count: int = 0
+    owner_id: Optional[str] = None
+    gallery: List[str] = []
+    address: Optional[str] = None
+    website: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    contact_phones: List[str] = []
+    promotions: Optional[str] = None
+    happy_hours: Optional[str] = None
+    ladies_fee: Optional[float] = None
+    birthday_perk: Optional[str] = None  # e.g. "Free bottle for your birthday week"
+    welcome_message: Optional[str] = None
+    welcome_perk: Optional[str] = None  # drink | entry — free offer with the welcome
+    health_grade: Optional[str] = None  # A | B | C (restaurants)
+    grade_verified: Optional[bool] = None  # False = waiting for an admin grade check
+    dinner_settings: Optional[dict] = None  # {open, close, max_tables}
+    plan_rank: Optional[int] = None  # owner's business plan (placement)
+    plan_badge: Optional[str] = None  # "Verified Elite" / "Luxe Collection"
+    zip: Optional[str] = None
+    country: Optional[str] = None
+    cuisine: Optional[str] = None
+    auto_party_posts: bool = False
 
 
 class EventOut(BaseModel):
+    plan_rank: Optional[int] = None
     id: str
     title: str
     venue_id: str
@@ -197,6 +224,9 @@ class EventOut(BaseModel):
     created_by: Optional[str] = None
     featured: bool = False
     spotlight: bool = False
+    doors_at: Optional[datetime] = None  # `date` is the start time
+    ends_at: Optional[datetime] = None
+    series_id: Optional[str] = None  # weekly party
 
 
 class EventCreate(BaseModel):
@@ -213,6 +243,8 @@ class EventCreate(BaseModel):
     plus_one_limit: int = Field(default=3, ge=0, le=7)
     guest_list_visible: bool = True
     table_min_spend: Optional[float] = Field(default=None, ge=0, le=100000)
+    doors_at: Optional[datetime] = None
+    ends_at: Optional[datetime] = None
 
 
 class TicketPurchaseIn(BaseModel):
@@ -321,6 +353,7 @@ def public_user(u: dict) -> UserOut:
         full_name=u["full_name"],
         role=u["role"],
         membership_tier=u["membership_tier"],
+        biz_active=u.get("role") != "venue_owner" or bool(u.get("biz_comp")) or u.get("biz_status") in ("trialing", "active", "past_due"),
         level=user_level(u),
         level_since=u.get("level_since"),
         referral_code=u["referral_code"],
@@ -331,7 +364,9 @@ def public_user(u: dict) -> UserOut:
         marketing_opt_in=u.get("marketing_opt_in", False),
         phone=u.get("phone"),
         city=u.get("city"),
-        venue_application=u.get("venue_application"),
+        ladies=bool(u.get("ladies")),
+        bio=u.get("bio"),
+        photo_url=u.get("photo_url"),
     )
 
 
@@ -443,12 +478,8 @@ def require_roles(*roles: str):
 async def register(body: RegisterIn):
     if body.role not in ALLOWED_ROLES or body.role == "admin":
         raise HTTPException(400, "Role not allowed for self-registration")
-    wants_venue = body.role == "venue_owner"
-    if wants_venue:
-        # Venue owners create venues and receive payouts, so an admin must approve them first.
-        # Until then they use the app as a normal guest.
-        body.role = "guest"
-        body.membership_tier = "member"
+    if body.role == "venue_owner":
+        body.membership_tier = "venue"
     elif body.membership_tier not in SELF_SERVE_TIERS:
         raise HTTPException(400, "This membership tier requires payment")
     existing = await db.users.find_one({"email": body.email.lower()})
@@ -468,12 +499,10 @@ async def register(body: RegisterIn):
         "phone": (body.phone or "").strip() or None,
         "city": (body.city or "").strip() or None,
         "marketing_opt_in": body.marketing_opt_in,
+        "ladies": body.ladies,
         "marketing_opt_in_at": datetime.now(timezone.utc) if body.marketing_opt_in else None,
         "created_at": datetime.now(timezone.utc),
     }
-    if wants_venue:
-        doc["venue_application"] = "pending"
-        doc["venue_application_at"] = datetime.now(timezone.utc)
     if body.invite_code and body.invite_code.strip():
         friend = await db.users.find_one({"referral_code": body.invite_code.strip().upper()}, {"_id": 0, "id": 1})
         if not friend:
@@ -487,11 +516,34 @@ async def register(body: RegisterIn):
     return {"access_token": issue_token(doc), "user": public_user(doc)}
 
 
+def admin_login_alert(user: dict, request: Request, method: str) -> None:
+    """Email the owner (SUPPORT_EMAIL, else the admin's own address) every time the admin account signs in."""
+    if user.get("role") != "admin":
+        return
+    from html import escape
+
+    from routes.notify import background  # noqa: E402
+    from services.emailer import send_email  # noqa: E402
+
+    to = os.environ.get("SUPPORT_EMAIL", "").strip() or user.get("email")
+    if not to:
+        return
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "") or "unknown").split(",")[0].strip()
+    agent = request.headers.get("user-agent", "unknown")[:200]
+    when = datetime.now(timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("America/Los_Angeles")).strftime("%a %b %-d, %Y · %-I:%M %p PT")
+    html = (f"<div style='font-family:Arial,sans-serif;color:#111;padding:24px'><h2>Admin sign-in to Nocturne</h2>"
+            f"<p><b>{escape(user.get('email', ''))}</b> signed in with {escape(method)}.</p><ul style='line-height:1.7'>"
+            f"<li>When: {escape(when)}</li><li>IP address: {escape(ip)}</li><li>Device: {escape(agent)}</li></ul>"
+            "<p>If this wasn't you, change the ADMIN_PASSWORD secret and redeploy right away.</p></div>")
+    background(send_email(to=to, subject="Nocturne: admin account signed in", html=html))
+
+
 @api.post("/auth/login", response_model=TokenOut)
-async def login(body: LoginIn):
+async def login(body: LoginIn, request: Request):
     user = await db.users.find_one({"email": body.email.lower()}, {"_id": 0})
     if not user or not verify_password(body.password, user.get("password_hash") or ""):
         raise HTTPException(401, "Incorrect email or password")
+    admin_login_alert(user, request, "email and password")
     return {"access_token": issue_token(user), "user": public_user(user)}
 
 
@@ -576,7 +628,7 @@ async def google_callback(code: Optional[str] = None, state: Optional[str] = Non
 
 
 @api.post("/auth/session", response_model=TokenOut)
-async def google_session(body: GoogleSessionIn):
+async def google_session(body: GoogleSessionIn, request: Request):
     """Step 3: the app exchanges the one-time session_id for a normal login token (valid 5 minutes, single use)."""
     data = await db.oauth_sessions.find_one_and_delete({"_id": body.session_id})
     if not data:
@@ -601,6 +653,50 @@ async def google_session(body: GoogleSessionIn):
         from routes.staff import claim_invites  # noqa: E402
 
         await claim_invites(user)
+    admin_login_alert(user, request, "Google")
+    return {"access_token": issue_token(user), "user": public_user(user)}
+
+
+class AppleIn(BaseModel):
+    identity_token: str = Field(min_length=20, max_length=4096)
+    full_name: Optional[str] = Field(default=None, max_length=80)
+    email: Optional[str] = Field(default=None, max_length=200)
+
+
+_apple_jwks = jwt.PyJWKClient("https://appleid.apple.com/auth/keys", cache_keys=True)
+
+
+@api.post("/auth/apple", response_model=TokenOut)
+async def apple_sign_in(body: AppleIn, request: Request):
+    """Sign in with Apple (iPhone): verify Apple's identity token, then find or create the member by Apple id."""
+    auds = [a.strip() for a in os.environ.get("APPLE_AUDIENCES", "").split(",") if a.strip()]
+    try:
+        key = (await asyncio.to_thread(_apple_jwks.get_signing_key_from_jwt, body.identity_token)).key
+        claims = jwt.decode(body.identity_token, key, algorithms=["RS256"], audience=auds, issuer="https://appleid.apple.com")
+    except Exception:
+        raise HTTPException(401, "Apple sign-in failed — try again")
+    sub = claims["sub"]
+    email = (claims.get("email") or body.email or "").lower() or None
+    user = await db.users.find_one({"apple_sub": sub}, {"_id": 0})
+    if not user and email:
+        user = await db.users.find_one({"email": email}, {"_id": 0})  # existing account with the same email: link it
+        if user:
+            await db.users.update_one({"id": user["id"]}, {"$set": {"apple_sub": sub}})
+    if not user:
+        name = (body.full_name or (email or "").split("@")[0] or "Member").strip()[:80]
+        user = {
+            "id": str(uuid.uuid4()), "email": email or f"apple-{sub[:12]}@privaterelay.appleid.com", "password_hash": None,
+            "full_name": name, "role": "guest", "membership_tier": "member", "level": "bronze",
+            "level_since": datetime.now(timezone.utc), "referral_code": _referral_code(name), "apple_sub": sub,
+            "wallet_balance": 0.0, "phone": None, "city": None, "auth_provider": "apple", "marketing_opt_in": True,
+            "marketing_opt_in_at": datetime.now(timezone.utc), "created_at": datetime.now(timezone.utc),
+        }
+        await db.users.insert_one(user)
+        user.pop("_id", None)
+        from routes.staff import claim_invites  # noqa: E402
+
+        await claim_invites(user)
+    admin_login_alert(user, request, "Apple")
     return {"access_token": issue_token(user), "user": public_user(user)}
 
 
@@ -609,47 +705,25 @@ async def me(user: Annotated[dict, Depends(current_user)]):
     return public_user(user)
 
 
-# ---------- Admin: venue-owner applications ----------
-
-@api.get("/admin/venue-applications", response_model=List[UserOut])
-async def venue_applications(user: Annotated[dict, Depends(require_roles("admin"))]):
-    cursor = db.users.find({"venue_application": "pending"}, {"_id": 0}).sort("venue_application_at", ASCENDING)
-    return [public_user(u) async for u in cursor]
-
-
-@api.post("/admin/venue-applications/{uid}/approve", response_model=UserOut)
-async def approve_venue_owner(uid: str, user: Annotated[dict, Depends(require_roles("admin"))]):
-    res = await db.users.update_one(
-        {"id": uid, "venue_application": "pending"},
-        {"$set": {"role": "venue_owner", "membership_tier": "venue", "venue_approved_by": user["id"],
-                  "venue_approved_at": datetime.now(timezone.utc)},
-         "$unset": {"venue_application": ""}},
-    )
-    if not res.modified_count:
-        raise HTTPException(404, "No pending application for this user")
-    return public_user(await db.users.find_one({"id": uid}, {"_id": 0}))
-
-
-@api.post("/admin/venue-applications/{uid}/reject", response_model=UserOut)
-async def reject_venue_owner(uid: str, user: Annotated[dict, Depends(require_roles("admin"))]):
-    res = await db.users.update_one(
-        {"id": uid, "venue_application": "pending"},
-        {"$set": {"venue_application": "rejected", "venue_rejected_by": user["id"]}},
-    )
-    if not res.modified_count:
-        raise HTTPException(404, "No pending application for this user")
-    return public_user(await db.users.find_one({"id": uid}, {"_id": 0}))
-
-
 # ---------- Venues ----------
 
+RESTAURANT_RX = "restaurant|eatery|bistro|grill|steakhouse|trattoria|brasserie|dining|sushi|kitchen"
+
+
 @api.get("/venues", response_model=List[VenueOut])
-async def list_venues(city: Optional[str] = None, q: Optional[str] = None):
+async def list_venues(city: Optional[str] = None, q: Optional[str] = None, section: Optional[str] = None):
     filt: dict = {}
+    if section == "restaurants":  # Restaurants board: A health grade only (reviews filtered below)
+        filt.update({"category": {"$regex": RESTAURANT_RX, "$options": "i"}, "health_grade": "A", "grade_verified": {"$ne": False}})
     if city:
         filt["city"] = city
     if q:
         filt["name"] = {"$regex": re.escape(q), "$options": "i"}
+    from routes.business import hidden_venue_ids  # noqa: E402
+
+    hidden = await hidden_venue_ids()
+    if hidden:
+        filt["id"] = {"$nin": list(hidden)}
     cursor = db.venues.find(filt, {"_id": 0}).sort("rating", DESCENDING)
     docs = [v async for v in cursor]
     ratings = await venue_ratings([v["id"] for v in docs])
@@ -659,8 +733,12 @@ async def list_venues(city: Optional[str] = None, q: Optional[str] = None):
             venues.append(VenueOut(**v, featured=_is_featured(v), **ratings.get(v["id"], {})))
         except (ValidationError, TypeError):
             logging.getLogger(__name__).warning("skipping malformed venue %s", v.get("id"))  # one bad record never breaks the list
+    if section == "restaurants":  # good reviews: 4.0+ from guests (or the listed rating before any reviews)
+        # host-run restaurants need at least one real guest review; curated listings (no owner) use their listed rating
+        venues = [v for v in venues if (v.guest_rating_count and (v.guest_rating or 0) >= 4.0)
+                  or (not v.guest_rating_count and not v.owner_id and v.rating >= 4.0)]
     # boosted first, then by the rating guests actually see
-    return sorted(venues, key=lambda v: (not v.featured, -(v.guest_rating or v.rating)))  # boosted venues first, stable by rating
+    return sorted(venues, key=lambda v: (not v.featured, -(v.plan_rank or 0), -(v.guest_rating or v.rating)))  # then higher business plans  # boosted venues first, stable by rating
 
 
 @api.get("/venues/{venue_id}", response_model=VenueOut)
@@ -707,6 +785,11 @@ async def list_events(city: Optional[str] = None, upcoming: bool = True):
         filt["city"] = city
     if upcoming:
         filt["date"] = {"$gte": datetime.now(timezone.utc)}
+    from routes.business import hidden_venue_ids  # noqa: E402
+
+    hidden = await hidden_venue_ids()
+    if hidden:
+        filt["venue_id"] = {"$nin": list(hidden)}
     cursor = db.events.find(filt, {"_id": 0}).sort("date", ASCENDING)
     boosted = await featured_venue_ids()
     events = []
@@ -717,7 +800,7 @@ async def list_events(city: Optional[str] = None, upcoming: bool = True):
         except ValidationError:
             logging.getLogger(__name__).warning("skipping malformed event %s", e.get("id"))  # one bad record never breaks the feed
     # promoter spotlights first, then boosted venues' events, then by date
-    return sorted(events, key=lambda e: (not e.spotlight, not e.featured))
+    return sorted(events, key=lambda e: (not e.spotlight, not e.featured, -(e.plan_rank or 0)))
 
 
 @api.get("/events/{event_id}", response_model=EventOut)
@@ -733,6 +816,9 @@ async def create_event(
     body: EventCreate,
     user: Annotated[dict, Depends(require_roles("venue_owner", "admin"))],
 ):
+    from routes.business import require_business  # noqa: E402
+
+    require_business(user)
     venue = await db.venues.find_one({"id": body.venue_id}, {"_id": 0})
     if not venue:
         raise HTTPException(404, "Venue not found")
@@ -745,6 +831,12 @@ async def create_event(
         raise HTTPException(400, "Title and a price between $0 and $10,000 are required")
     if not body.image_url.startswith("https://"):
         raise HTTPException(400, "Image must be an https link")
+    utc = lambda d: d if d is None or d.tzinfo else d.replace(tzinfo=timezone.utc)  # noqa: E731
+    doors, ends = utc(body.doors_at), utc(body.ends_at)
+    if doors and not (ev_date - timedelta(hours=6) <= doors <= ev_date):
+        raise HTTPException(400, "Doors must open before the start time (within 6 hours)")
+    if ends and not (ev_date < ends <= ev_date + timedelta(hours=24)):
+        raise HTTPException(400, "End time must be after the start time (within 24 hours)")
     min_level = body.min_level or venue.get("min_level", "bronze")
     if min_level not in LEVEL_RANK:
         raise HTTPException(400, "Unknown level")
@@ -756,6 +848,8 @@ async def create_event(
         "venue_name": venue["name"],
         "city": venue["city"],
         "date": body.date,
+        "doors_at": doors,
+        "ends_at": ends,
         "price": body.price,
         "image_url": body.image_url,
         "description": body.description,
@@ -770,9 +864,13 @@ async def create_event(
         "has_tables": bool(tables),
         "created_by": user["id"],
         "created_at": datetime.now(timezone.utc),
+        "plan_rank": venue.get("plan_rank"), "fee_pct": venue.get("fee_pct", PLATFORM_FEE_PCT),  # owner's business plan
     }
     await db.events.insert_one(doc)
     doc.pop("_id", None)
+    from routes.social import alert_followers  # noqa: E402
+
+    alert_followers(doc)
     return EventOut(**doc)
 
 
@@ -811,7 +909,11 @@ def ticket_price(event: dict, user: dict, qty: int) -> tuple[float, float, float
     if exp and (exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)) <= datetime.now(timezone.utc):
         allowed = 0
     base = round(each * qty - each * min(qty, allowed) * deal.get("pct", 0) / 100, 2)
-    fee = round(base * PLATFORM_FEE_PCT, 2)
+    from routes.community import ladies_free  # noqa: E402
+
+    if ladies_free(event, user):  # her own spot on a ladies' free guest list costs nothing; plus-ones pay
+        base = max(0.0, round(base - each, 2))
+    fee = round(base * event.get("fee_pct", PLATFORM_FEE_PCT), 2)  # lower on higher business plans
     return base, fee, round(base + fee, 2)
 
 
@@ -862,6 +964,7 @@ async def issue_ticket(
         "venue_name": event["venue_name"],
         "user_id": user["id"],
         "promoter_id": promoter_id,
+        "ladies_free": __import__("routes.community", fromlist=["ladies_free"]).ladies_free(event, user),
         "quantity": qty,
         "total_paid": round(total - credit_used, 2),
         "credit_used": credit_used,
@@ -911,7 +1014,15 @@ async def check_in(
         t = None
     if not t:
         raise HTTPException(404, "Ticket not found")
-    if user["role"] not in ("promoter", "venue_owner", "admin"):
+    if user["role"] == "venue_owner":  # owners only scan their own venues' events
+        own = await db.events.find_one({"id": t["event_id"]}, {"_id": 0, "venue_id": 1, "created_by": 1})
+        v_own = await db.venues.find_one({"id": (own or {}).get("venue_id"), "owner_id": user["id"]}, {"_id": 1})
+        if not v_own and (own or {}).get("created_by") != user["id"]:
+            from routes.staff import is_door_staff  # noqa: E402
+
+            if not await is_door_staff((own or {}).get("venue_id"), user["id"], t["event_id"]):
+                raise HTTPException(403, "You can only check in guests for your own venues")
+    if user["role"] not in ("venue_owner", "admin"):  # promoters & guests: only when on a door shift
         from routes.staff import is_door_staff  # noqa: E402
 
         ev = await db.events.find_one({"id": t["event_id"]}, {"_id": 0, "venue_id": 1})
@@ -931,6 +1042,9 @@ async def check_in(
     from routes.venueops import vip_arrival  # noqa: E402
 
     background(vip_arrival(t))
+    from routes.community import on_checkin  # noqa: E402
+
+    background(on_checkin(t, user))
     return TicketOut(**t)
 
 
@@ -1010,26 +1124,32 @@ async def withdraw(
 ):
     if body.amount <= 0:
         raise HTTPException(400, "Amount must be positive")
+    return await create_withdrawal(user, body.amount)
+
+
+async def create_withdrawal(user: dict, amount: float, scheduled: bool = False) -> dict:
+    """Moves `amount` out of the wallet into a payout (sent to the linked bank when connected)."""
     fee = WITHDRAWAL_FEE
-    net = round(body.amount - fee, 2)
+    amount = round(amount, 2)
+    net = round(amount - fee, 2)
     if net <= 0:
         raise HTTPException(400, f"Amount must exceed ${fee:.2f} withdrawal fee")
     res = await db.users.update_one(
-        {"id": user["id"], "wallet_balance": {"$gte": body.amount}},
-        {"$inc": {"wallet_balance": -body.amount}},
+        {"id": user["id"], "wallet_balance": {"$gte": amount}},
+        {"$inc": {"wallet_balance": -amount}},
     )
     if res.modified_count == 0:
         raise HTTPException(400, "Insufficient balance")
     wid = str(uuid.uuid4())
     await db.withdrawals.insert_one({
         "id": wid, "user_id": user["id"], "user_name": user["full_name"],
-        "amount": body.amount, "fee": fee, "net": net, "status": "pending",
+        "amount": amount, "fee": fee, "net": net, "status": "pending", "scheduled": scheduled,
         "created_at": datetime.now(timezone.utc),
     })
     from routes.billing import try_auto_withdraw  # noqa: E402 — sends to the linked bank when connected
 
     res = await try_auto_withdraw(wid)
-    return {"withdrawn": body.amount, "fee": fee, "net": net, "status": res["status"]}
+    return {"withdrawn": amount, "fee": fee, "net": net, "status": res["status"], "id": wid}
 
 
 # ---------- Reservations ----------
@@ -1112,8 +1232,17 @@ from routes.staff import router as staff_router  # noqa: E402
 from routes.venueops import router as venueops_router  # noqa: E402
 from routes.support import router as support_router  # noqa: E402
 from routes.account import router as account_router  # noqa: E402
+from routes.community import router as community_router  # noqa: E402
+from routes.uploads import router as uploads_router  # noqa: E402
+from routes.payouts import router as payouts_router  # noqa: E402
+from routes.hostedit import router as hostedit_router  # noqa: E402
+from routes.social import router as social_router  # noqa: E402
 
 app.include_router(api)
+app.include_router(uploads_router)
+app.include_router(payouts_router)
+app.include_router(hostedit_router)
+app.include_router(social_router)
 app.include_router(extras_router)
 app.include_router(features_router)
 app.include_router(rewards_router)
@@ -1128,6 +1257,18 @@ app.include_router(staff_router)
 app.include_router(venueops_router)
 app.include_router(support_router)
 app.include_router(account_router)
+app.include_router(community_router)
+from routes.dining import router as dining_router  # noqa: E402
+
+app.include_router(dining_router)
+from routes.business import router as business_router  # noqa: E402
+from routes.search import router as search_router  # noqa: E402
+
+app.include_router(business_router)
+app.include_router(search_router)
+from routes.saves import router as saves_router  # noqa: E402
+
+app.include_router(saves_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1144,7 +1285,26 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 async def _startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     app.state.feature_index_task = asyncio.create_task(ensure_feature_indexes())
+    app.state.dinner_index_task = asyncio.ensure_future(db.dinners.create_index(
+        "active_key", unique=True, partialFilterExpression={"active_key": {"$type": "string"}}, name="one_active_dinner"))
+    app.state.waitlist_index_task = asyncio.ensure_future(db.dinner_waitlist.create_index(
+        [("venue_id", 1), ("date", 1), ("time", 1), ("user_id", 1)], unique=True, name="one_wait"))
     app.state.gift_index_task = asyncio.ensure_future(db.gifts.create_index("code", unique=True, name="gift_code"))
+    app.state.link_index_task = asyncio.ensure_future(
+        db.promoter_links.create_index([("code", 1), ("event_id", 1)], unique=True, name="promoter_link"))
+    app.state.reward_index_task = asyncio.ensure_future(db.regular_rewards.create_index(
+        [("venue_id", 1), ("user_id", 1)], unique=True, partialFilterExpression={"used": False}, name="one_open_reward"))
+    app.state.follow_index_task = asyncio.ensure_future(
+        db.venue_follows.create_index([("venue_id", 1), ("user_id", 1)], unique=True, name="venue_follow"))
+    app.state.welcome_index_task = asyncio.ensure_future(
+        db.venue_welcomes.create_index([("venue_id", 1), ("user_id", 1)], unique=True, name="venue_welcome"))
+    app.state.gift_index_task = asyncio.ensure_future(db.gift_invites.create_index("code", unique=True, name="gift_code"))
+    app.state.gift_from_index_task = asyncio.ensure_future(db.gift_invites.create_index(
+        [("venue_id", 1), ("from_user", 1)], unique=True, name="gift_from"))
+    app.state.apple_index_task = asyncio.ensure_future(db.users.create_index(
+        "apple_sub", unique=True, partialFilterExpression={"apple_sub": {"$type": "string"}}, name="apple_sub"))
+    app.state.autopost_index_task = asyncio.ensure_future(db.venue_updates.create_index(
+        [("event_id", 1)], unique=True, partialFilterExpression={"auto": True, "deleted": False}, name="one_auto_post"))
     app.state.oauth_index_task = asyncio.ensure_future(
         db.oauth_sessions.create_index("created_at", expireAfterSeconds=600, name="oauth_ttl"))
     app.state.push_index_task = asyncio.ensure_future(asyncio.gather(
@@ -1152,15 +1312,15 @@ async def _startup():
         db.push_tokens.create_index("user_id", name="user"),
         db.push_sent.create_index("created_at", expireAfterSeconds=7 * 24 * 3600, name="push_sent_ttl"),
     ))
-    # Demo users/venues only in development — never in production (their passwords are public)
+    # Demo users/venues/restaurants only in development — never in production (their passwords are public)
     if SEED_DEMO_DATA:
         from services.seed import seed_all  # local
         app.state.seed_task = asyncio.create_task(seed_all(db))
     else:
         logging.getLogger(__name__).info("SEED_DEMO_DATA is off — skipping demo data")
         if SEED_CATALOG:
-            from services.seed import _seed_partners_and_articles  # local
-            app.state.catalog_task = asyncio.create_task(_seed_partners_and_articles(db))
+            from services.seed import seed_catalog  # local
+            app.state.catalog_task = asyncio.create_task(seed_catalog(db))
     from routes.notify import reminder_loop  # local
 
     app.state.reminder_task = asyncio.create_task(reminder_loop())
@@ -1173,15 +1333,14 @@ async def _startup():
     from routes.alerts import alerts_loop  # local
 
     app.state.alerts_task = asyncio.create_task(alerts_loop())
+    from routes.payouts import payout_loop  # local
+
+    app.state.payout_task = asyncio.create_task(payout_loop())
 
 
 @app.on_event("shutdown")
 async def _shutdown():
-    for name in ("index_task", "feature_index_task", "seed_task", "reminder_task", "feedback_task",
-                 "night_task", "alerts_task", "catalog_task"):
-        task = getattr(app.state, name, None)
-        if task:
-            task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await task
+    app.state.index_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await app.state.index_task
     client.close()

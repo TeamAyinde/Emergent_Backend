@@ -41,7 +41,7 @@ def _now():
 
 
 class CheckoutIn(BaseModel):
-    kind: Literal["ticket", "table", "reservation", "membership", "boost", "spotlight", "gift"]
+    kind: Literal["ticket", "table", "reservation", "membership", "boost", "spotlight", "gift", "security", "pickup", "dinner", "business"]
     origin_url: str = Field(max_length=300)
     return_url: Optional[str] = Field(default=None, max_length=300)  # native deep link
     event_id: Optional[str] = None
@@ -54,10 +54,11 @@ class CheckoutIn(BaseModel):
     date: Optional[datetime] = None
     notes: Optional[str] = Field(default=None, max_length=500)
     level: Optional[str] = None
-    plan: Optional[str] = None  # boost: week | month · spotlight: 3days | week
+    plan: Optional[str] = None  # boost: week | month · spotlight: 3days | week · business: standard | premium | vip | chain
     interval: Literal["month", "year"] = "month"  # membership billing
     recipient_email: Optional[EmailStr] = None  # gift
     note: Optional[str] = Field(default=None, max_length=200)  # gift message
+    request_id: Optional[str] = None  # security deposit
 
 
 class CheckoutOut(BaseModel):
@@ -124,6 +125,22 @@ async def _quote(body: CheckoutIn, user: dict) -> dict:
         return await quote_spotlight(body.event_id or "", body.plan or "", user)
     if body.kind == "gift":
         return quote_gift(body.level, body.recipient_email, body.note)
+    if body.kind == "security":
+        from routes.community import quote_security_deposit  # noqa: E402
+
+        return await quote_security_deposit(body.request_id or "", user)
+    if body.kind == "pickup":
+        from routes.dining import quote_pickup  # noqa: E402
+
+        return await quote_pickup(body.request_id or "", user)
+    if body.kind == "business":
+        from routes.business import quote_business  # noqa: E402
+
+        return await quote_business(body.plan or "", user)
+    if body.kind == "dinner":
+        from routes.dining import quote_dinner_deposit  # noqa: E402
+
+        return await quote_dinner_deposit(body.request_id or "", user)
     # membership: monthly subscription, auto-renews
     if body.level not in LEVEL_RANK:
         raise HTTPException(400, "Unknown level")
@@ -173,6 +190,22 @@ async def _fulfil(tx: dict, payment_session: Optional[str]) -> str:
         return await apply_spotlight(tx)
     if tx["kind"] == "gift":
         return await create_gift(tx)
+    if tx["kind"] == "security":
+        from routes.community import pay_security_deposit  # noqa: E402
+
+        return await pay_security_deposit(tx, payment_session)
+    if tx["kind"] == "pickup":
+        from routes.dining import pay_pickup  # noqa: E402
+
+        return await pay_pickup(tx, payment_session)
+    if tx["kind"] == "dinner":
+        from routes.dining import pay_dinner_deposit  # noqa: E402
+
+        return await pay_dinner_deposit(tx, payment_session)
+    if tx["kind"] == "business":
+        from routes.business import activate_business  # noqa: E402
+
+        return await activate_business(tx, payment_session)
     return await activate_subscription(tx, payment_session)
 
 
@@ -236,7 +269,7 @@ async def create_checkout(body: CheckoutIn, user: UserDep):
     q = await _quote(body, user)
     # one open checkout per item: close earlier unpaid attempts so nobody pays twice
     same = {f"payload.{k}": v for k, v in q["payload"].items()
-            if k in ("event_id", "table_id", "venue_id", "date", "level")}
+            if k in ("event_id", "table_id", "venue_id", "date", "level", "request_id", "stage")}
     async for old in db.payment_transactions.find(
             {"user_id": user["id"], "kind": body.kind, "status": "initiated", "fulfilled": False, **same}, {"_id": 0}):
         await _close_open(old)
@@ -272,7 +305,11 @@ async def create_checkout(body: CheckoutIn, user: UserDep):
     else:
         success = f"{origin}/payment-result?session_id={{CHECKOUT_SESSION_ID}}"
         cancel = f"{origin}/payment-result?cancelled=1&tx={tx['id']}"
-    if q.get("subscription"):
+    if q.get("business"):
+        from routes.business import business_subscription_params  # noqa: E402
+
+        params = await business_subscription_params(user, q["payload"])
+    elif q.get("subscription"):
         params = subscription_params(user, q["payload"]["level"], q["payload"].get("interval", "month"))
     else:
         params = {"mode": "payment", "payment_method_types": ["card"], "line_items": [{
@@ -355,7 +392,10 @@ async def stripe_webhook(request: Request):
             if session_paid(await retrieve_session(obj["id"])):
                 await _complete(obj["id"])
         elif typ.startswith("customer.subscription."):
-            await sync_subscription_id(obj["id"])
+            from routes.business import sync_business_subscription  # noqa: E402
+
+            if not await sync_business_subscription(obj["id"]):
+                await sync_subscription_id(obj["id"])
         elif typ.startswith("invoice."):
             # older API versions: invoice.subscription; newer: invoice.parent.subscription_details.subscription
             sub_id = obj.get("subscription") or (((obj.get("parent") or {}).get("subscription_details") or {}).get("subscription"))
