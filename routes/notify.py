@@ -88,6 +88,14 @@ async def booking_email(tx: dict, rid: str) -> None:
                 f"{_fmt(r.get('date'))}</p><p>Party of {r['party_size']}</p>{paid}"
                 f"<p>Booking ref: <strong>{escape(rid[:8].upper())}</strong>.</p>")
         subject = f"Your reservation at {r.get('venue_name', BRAND)} is confirmed"
+    from routes.orders import _load, cancel_url, policy_text  # noqa: E402
+
+    url = cancel_url(tx["kind"], rid)
+    if url:
+        _, venue, _ = await _load(tx["kind"], rid)
+        body += (f'<p style="margin:24px 0 8px"><a href="{escape(url)}" style="display:inline-block;padding:12px 22px;'
+                 'border-radius:24px;border:1px solid #111;color:#111;text-decoration:none;font-weight:bold">Cancel order</a></p>'
+                 f'<p style="font-size:12px;color:#666">{escape(policy_text(venue))}</p>')
     await send_email(to=user["email"], subject=subject, html=_wrap("Booking confirmed", body))
     await db.payment_transactions.update_one({"id": tx["id"]}, {"$set": {"email_sent": True}})
 

@@ -18,6 +18,7 @@ UserDep = Annotated[dict, Depends(current_user)]
 
 SECTIONS = ["Afterhours", "Afterparties", "Bars & Lounges", "Ladies Free Guest List", "Special Events", "Private Security"]
 LADIES_TAG = "Ladies Free Guest List"
+VENUE_TYPES = ["Nightclub", "Club", "Lounge", "Bar", "Sports Bar", "Rooftop", "Restaurant", "Hotel"]
 DEFAULT_LADIES_FEE = 10.0  # venue pays the promoter per lady checked in
 TABLE_COMMISSION = 0.10  # promoter share of table/bottle minimum spend
 
@@ -144,6 +145,9 @@ class VenueInfoIn(BaseModel):
     health_grade: Optional[Literal["A", "B", "C", ""]] = None  # restaurants: posted health inspection grade
     cuisine: Optional[str] = Field(default=None, max_length=60)
     ladies_fee: Optional[float] = Field(default=None, ge=10, le=500)
+    table_commission_pct: Optional[float] = Field(default=None, ge=10, le=20)  # promoter share of tables/bottles
+    cancel_hours: Optional[int] = Field(default=None, ge=-1, le=168)  # -1 = no refunds
+    cancel_refund_to: Optional[Literal["card", "credit"]] = None
 
 
 @router.put("/host/venues/{vid}/info")
@@ -153,7 +157,7 @@ async def update_venue_info(vid: str, body: VenueInfoIn, user: HostDep):
         raise HTTPException(403, "Not your venue")
     upd = body.model_dump(exclude_none=True)
     cur = await db.venues.find_one({"id": vid}, {"_id": 0, "category": 1})
-    if "category" in upd and upd["category"] != (cur or {}).get("category") and upd["category"] not in SECTIONS + ["Nightclub", "Lounge", "Rooftop", "Restaurant"]:
+    if "category" in upd and upd["category"] != (cur or {}).get("category") and upd["category"] not in SECTIONS + VENUE_TYPES:
         raise HTTPException(400, "Unknown category")
     for k in ("image_url", "website"):
         if k in upd:
@@ -167,6 +171,8 @@ async def update_venue_info(vid: str, body: VenueInfoIn, user: HostDep):
         if prev.get("health_grade") != upd["health_grade"] or prev.get("grade_verified") is False:
             # owner-posted grades wait for an admin check before the Restaurants board
             upd.update({"grade_verified": False, "grade_submitted_at": datetime.now(timezone.utc)})
+    if upd.get("cancel_hours") == -1:
+        upd["cancel_hours"] = None  # stored as "no refunds"
     if upd:
         await db.venues.update_one({"id": vid}, {"$set": upd})
     return await db.venues.find_one({"id": vid}, {"_id": 0})
@@ -197,8 +203,12 @@ async def _credit_promoter(promoter_id: str, venue_id: Optional[str], amount: fl
 async def on_checkin(ticket: dict, by: dict) -> None:
     """Background after a check-in: pay the promoter the venue's ladies fee for a free ladies' guest.
     Only a door check by the venue (owner, admin or door staff on shift) counts — never the promoter themself."""
-    if not ticket.get("promoter_id") or not ticket.get("ladies_free") or by["id"] == ticket["promoter_id"]:
+    if not ticket.get("promoter_id") or by["id"] == ticket["promoter_id"]:
         return
+    if not ticket.get("ladies_free"):  # any woman a promoter brings counts, not only the free ladies' list
+        guest = await db.users.find_one({"id": ticket["user_id"]}, {"_id": 0, "ladies": 1, "membership_tier": 1})
+        if not ((guest or {}).get("ladies") or (guest or {}).get("membership_tier") == "free_girl"):
+            return
     ev = await db.events.find_one({"id": ticket["event_id"]}, {"_id": 0, "venue_id": 1, "title": 1})
     venue = await db.venues.find_one({"id": (ev or {}).get("venue_id")}, {"_id": 0, "ladies_fee": 1, "owner_id": 1}) if ev else None
     if by["role"] != "admin" and (venue or {}).get("owner_id") != by["id"]:
@@ -216,8 +226,10 @@ async def on_table_booked(booking: dict, event: dict) -> None:
     t = await db.tickets.find_one({"event_id": event["id"], "user_id": booking["user_id"], "promoter_id": {"$ne": None}},
                                   {"_id": 0, "promoter_id": 1})
     if t:
-        await _credit_promoter(t["promoter_id"], event.get("venue_id"), booking.get("min_spend", 0) * TABLE_COMMISSION, "table",
-                               booking["id"], f"10% of table {booking.get('table_id', '')} at {event['title']}")
+        venue = await db.venues.find_one({"id": event.get("venue_id")}, {"_id": 0, "table_commission_pct": 1}) or {}
+        pct = (venue.get("table_commission_pct") or TABLE_COMMISSION * 100) / 100
+        await _credit_promoter(t["promoter_id"], event.get("venue_id"), booking.get("min_spend", 0) * pct, "table",
+                               booking["id"], f"{pct:.0%} of table {booking.get('table_id', '')} at {event['title']}")
 
 
 class Tally(BaseModel):

@@ -239,7 +239,8 @@ async def hidden_venue_ids() -> set:
     owners = await db.venues.distinct("owner_id", {"owner_id": {"$nin": [None, ""]}})
     inactive = [u["id"] async for u in db.users.find(
         {"id": {"$in": owners}, "role": "venue_owner", "biz_comp": {"$ne": True}, "biz_status": {"$nin": list(ACTIVE)}}, {"_id": 0, "id": 1})]
-    ids = set(await db.venues.distinct("id", {"owner_id": {"$in": inactive}})) if inactive else set()
+    # a claimed listing stays visible as a basic page even before its owner picks a plan (they just can't post events)
+    ids = set(await db.venues.distinct("id", {"owner_id": {"$in": inactive}, "listing": {"$ne": True}})) if inactive else set()
     _HIDDEN.update(at=time.time(), ids=ids)
     return ids
 

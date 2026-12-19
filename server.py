@@ -200,6 +200,11 @@ class VenueOut(BaseModel):
     country: Optional[str] = None
     cuisine: Optional[str] = None
     auto_party_posts: bool = False
+    cancel_hours: Optional[int] = 24  # members can cancel for money back until this many hours before (None = no refunds)
+    cancel_refund_to: str = "card"  # "card" | "credit"
+    table_commission_pct: Optional[float] = None  # promoter share of tables (10–20%, default 10)
+    listing: bool = False  # added by Nocturne from public info; the business hasn't claimed it yet if owner_id is empty
+    claim_pending: bool = False
 
 
 class EventOut(BaseModel):
@@ -268,6 +273,9 @@ class TicketOut(BaseModel):
     checked_in: bool
     created_at: datetime
     credit_used: float = 0.0
+    status: str = "confirmed"  # confirmed | cancelled | refunded
+    ladies_free: bool = False
+    guest_woman: Optional[bool] = None  # filled at the door check-in: the guest registered as a woman (check ID)
 
 
 class ReservationIn(BaseModel):
@@ -711,8 +719,14 @@ RESTAURANT_RX = "restaurant|eatery|bistro|grill|steakhouse|trattoria|brasserie|d
 
 
 @api.get("/venues", response_model=List[VenueOut])
-async def list_venues(city: Optional[str] = None, q: Optional[str] = None, section: Optional[str] = None):
+async def list_venues(city: Optional[str] = None, q: Optional[str] = None, section: Optional[str] = None,
+                      group: Optional[str] = None):
     filt: dict = {}
+    if group:  # clubs | bars | restaurants | hotels | afterhours
+        from routes.listings import group_categories  # noqa: E402
+
+        cats = group_categories(group)
+        filt["category"] = {"$in": cats} if group != "restaurants" else {"$regex": RESTAURANT_RX, "$options": "i"}
     if section == "restaurants":  # Restaurants board: A health grade only (reviews filtered below)
         filt.update({"category": {"$regex": RESTAURANT_RX, "$options": "i"}, "health_grade": "A", "grade_verified": {"$ne": False}})
     if city:
@@ -1028,8 +1042,10 @@ async def check_in(
         ev = await db.events.find_one({"id": t["event_id"]}, {"_id": 0, "venue_id": 1})
         if not await is_door_staff((ev or {}).get("venue_id"), user["id"], t["event_id"]):
             raise HTTPException(403, "Only door staff on shift for this event can check in this ticket")
+    if t.get("status") in ("cancelled", "refunded"):
+        raise HTTPException(400, "This ticket was cancelled")
     res = await db.tickets.update_one(
-        {"id": t["id"], "checked_in": False},
+        {"id": t["id"], "checked_in": False, "status": {"$nin": ["cancelled", "refunded"]}},
         {"$set": {"checked_in": True, "checked_in_at": datetime.now(timezone.utc)}},
     )
     if res.modified_count == 0:
@@ -1045,6 +1061,8 @@ async def check_in(
     from routes.community import on_checkin  # noqa: E402
 
     background(on_checkin(t, user))
+    guest = await db.users.find_one({"id": t["user_id"]}, {"_id": 0, "ladies": 1, "membership_tier": 1})
+    t["guest_woman"] = bool((guest or {}).get("ladies") or (guest or {}).get("membership_tier") == "free_girl")
     return TicketOut(**t)
 
 
@@ -1267,8 +1285,12 @@ from routes.search import router as search_router  # noqa: E402
 app.include_router(business_router)
 app.include_router(search_router)
 from routes.saves import router as saves_router  # noqa: E402
+from routes.orders import router as orders_router  # noqa: E402
+from routes.listings import router as listings_router  # noqa: E402
 
 app.include_router(saves_router)
+app.include_router(orders_router)
+app.include_router(listings_router)
 
 app.add_middleware(
     CORSMiddleware,

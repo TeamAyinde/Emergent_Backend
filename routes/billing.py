@@ -20,6 +20,7 @@ UserDep = Annotated[dict, Depends(current_user)]
 PayeeDep = Annotated[dict, Depends(require_roles("promoter", "venue_owner"))]
 log = logging.getLogger("billing")
 TRIAL_DAYS = 7
+TRIAL_FEE = 1.00  # gentlemen pay $1 today for the first 7 days (also proves the card works), then the full price
 BOOST_PLANS = {"week": (49.0, 7), "month": (149.0, 30)}
 SPOTLIGHT_PLANS = {"3days": (39.0, 3), "week": (79.0, 7)}
 YEARLY_PRICE = {"gold": 1490.0}  # 2 months free vs 12 × $149
@@ -34,7 +35,8 @@ def _now():
 # ---------- Memberships ----------
 
 def trial_eligible(user: dict, level: str) -> bool:
-    return level == "bronze" and user.get("membership_tier") == "trial_male" and not user.get("trial_used")
+    """Gentlemen's first membership, any level: $1 for 7 days, then that level's monthly price."""
+    return user.get("membership_tier") == "trial_male" and not user.get("trial_used")
 
 
 def subscription_params(user: dict, level: str, interval: str = "month") -> dict:
@@ -59,6 +61,12 @@ def subscription_params(user: dict, level: str, interval: str = "month") -> dict
         "subscription_data": sub_data,
         "payment_method_collection": "always",
     }
+    if trial:  # one-time $1 on the first invoice; the monthly price starts when the 7 days end
+        params["line_items"].append({
+            "price_data": {"currency": "usd", "unit_amount": round(TRIAL_FEE * 100),
+                           "product_data": {"name": f"First {TRIAL_DAYS} days of Nocturne {level.capitalize()}"}},
+            "quantity": 1,
+        })
     if user.get("stripe_customer_id"):
         params["customer"] = user["stripe_customer_id"]
     else:

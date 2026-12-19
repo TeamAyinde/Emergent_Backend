@@ -19,7 +19,7 @@ from pydantic import BaseModel, EmailStr, Field
 
 from routes.billing import (
     YEARLY_PRICE, activate_subscription, apply_boost, apply_spotlight, quote_boost, quote_spotlight, send_transfer, subscription_params, sync_account_id,
-    sync_subscription_id, trial_eligible,
+    sync_subscription_id, trial_eligible, TRIAL_FEE,
 )
 from routes.growth import create_gift, quote_gift
 from routes.features import approved_request, quote_table, save_table
@@ -160,9 +160,9 @@ async def _quote(body: CheckoutIn, user: dict) -> dict:
                 "payload": {"level": body.level, "interval": "year"}, "no_credit": True, "subscription": True}
     price = LEVEL_PRICE[body.level]
     trial = trial_eligible(user, body.level)
-    label = (f"Nocturne {body.level.capitalize()} · 7 days free, then ${price:.2f}/month" if trial
+    label = (f"Nocturne {body.level.capitalize()} · $1 for 7 days, then ${price:.2f}/month" if trial
              else f"Nocturne {body.level.capitalize()} · ${price:.2f}/month")
-    return {"total": 0.0 if trial else price, "label": label, "venue_id": None,
+    return {"total": TRIAL_FEE if trial else price, "label": label, "venue_id": None,
             "payload": {"level": body.level}, "no_credit": True, "subscription": True}
 
 

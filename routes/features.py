@@ -1,6 +1,6 @@
 """Concierge chat, table map bookings, guest list / approval / waitlist, host studio."""
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -85,12 +85,41 @@ async def send_message(body: MessageIn, user: UserDep):
     if not body.text.strip():
         raise HTTPException(400, "Message is empty")
     first = await db.concierge_messages.count_documents({"member_id": user["id"]}) == 0
+    prev = await db.concierge_messages.find_one({"member_id": user["id"], "sender": "member"}, {"created_at": 1},
+                                                sort=[("created_at", DESCENDING)])
     msg = await _post(user, "member", user["full_name"], body.text)
     if first:
         await _post(user, "concierge", "Nocturne Concierge",
                     f"Welcome, {user['full_name'].split()[0]}. Your lifestyle manager has your request and will reply shortly. "
                     "Gold members are answered first.")
+    # Tell the team right away: push to every admin's phone, and email SUPPORT_EMAIL
+    # (email at most once per member per 15 minutes so a back-and-forth chat doesn't flood the inbox).
+    quiet = prev is None or _now() - _aware(prev["created_at"]) > timedelta(minutes=15)
+    await _alert_team(user, msg.text, email=quiet)
     return msg
+
+
+async def _alert_team(member: dict, text: str, email: bool) -> None:
+    import os
+    from html import escape
+    from urllib.parse import quote
+
+    from routes.notify import background  # noqa: E402
+    from services.emailer import send_email  # noqa: E402
+
+    level = user_level(member).title()
+    admins = [a["id"] async for a in db.users.find({"role": "admin"}, {"id": 1})]
+    if admins:
+        push(admins, f"Concierge · {member['full_name']} ({level})", text[:140],
+             f"/admin/thread/{member['id']}?name={quote(member['full_name'])}", key=f"cc-{member['id']}-{int(_now().timestamp())}",
+             kind="concierge")
+    to = os.environ.get("SUPPORT_EMAIL", "").strip()
+    if email and to:
+        html = (f"<div style='font-family:Arial,sans-serif;color:#111;padding:24px'><h2>New concierge request</h2>"
+                f"<p><b>{escape(member['full_name'])}</b> ({escape(level)} member, {escape(member.get('email', ''))}) wrote:</p>"
+                f"<blockquote style='border-left:3px solid #E5A93C;margin:0;padding:8px 14px'>{escape(text)}</blockquote>"
+                "<p>Reply in the Nocturne app: Profile → Admin dashboard → Concierge inbox.</p></div>")
+        background(send_email(to=to, subject=f"Nocturne concierge: {member['full_name']} needs a reply", html=html))
 
 
 @router.get("/admin/concierge/threads", response_model=List[ThreadOut])
