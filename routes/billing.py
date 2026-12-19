@@ -41,6 +41,9 @@ def subscription_params(user: dict, level: str, interval: str = "month") -> dict
     trial = interval == "month" and trial_eligible(user, level)
     amount = YEARLY_PRICE[level] if interval == "year" else LEVEL_PRICE[level]
     sub_data: dict = {"metadata": {"user_id": user["id"], "level": level}}
+    # A working card is required up front; if it is missing when the trial ends, cancel instead of
+    # leaving an unpaid subscription. Stripe charges the card automatically when the trial ends.
+    sub_data["trial_settings"] = {"end_behavior": {"missing_payment_method": "cancel"}}
     if trial:
         sub_data["trial_period_days"] = TRIAL_DAYS
     params = {

@@ -36,8 +36,8 @@ PUBLIC_API_URL = os.environ.get("PUBLIC_API_URL", "").rstrip("/")
 # Comma-separated list of web origins allowed to call the API, e.g. https://emergents.netlify.app
 CORS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 # Mobile deep-link schemes the API may redirect back to (payments, Google sign-in)
-APP_SCHEME = os.environ.get("APP_SCHEME", "emergents").strip().rstrip(":/")
-APP_SCHEMES = tuple(dict.fromkeys(["exp://", "exps://", f"{APP_SCHEME}://", "frontend://", "emergents://"]))
+APP_SCHEME = os.environ.get("APP_SCHEME", "nocturne").strip().rstrip(":/")
+APP_SCHEMES = tuple(dict.fromkeys(["exp://", "exps://", f"{APP_SCHEME}://", "nocturne://", "frontend://", "emergents://"]))
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 # Demo accounts + sample venues are created ONLY when this is "true" (local development)

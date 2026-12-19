@@ -121,6 +121,9 @@ async def business_subscription_params(user: dict, payload: dict) -> dict:
         else:
             price = round(price * (1 - EARLY_FIRST), 2)  # test mode: intro early-bird rate (no coupon support)
     sub_data: dict = {"metadata": {"user_id": user["id"], "biz_plan": payload["plan"]}}
+    # A working card is required up front; if it is missing when the trial ends, cancel instead of
+    # leaving an unpaid subscription. Stripe charges the card automatically when the trial ends.
+    sub_data["trial_settings"] = {"end_behavior": {"missing_payment_method": "cancel"}}
     if payload.get("trial"):
         sub_data["trial_period_days"] = TRIAL_DAYS
     params = {
