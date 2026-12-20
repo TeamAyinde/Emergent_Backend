@@ -262,6 +262,11 @@ class JoinIn(BaseModel):
     quantity: int = Field(default=1, ge=1, le=8)
     promoter_code: Optional[str] = None
     note: Optional[str] = Field(default="", max_length=300)
+    tier_id: Optional[str] = None  # ticket type
+    discount_code: Optional[str] = Field(default=None, max_length=20)
+    link_code: Optional[str] = Field(default=None, max_length=20)  # host tracking link
+    password: Optional[str] = Field(default=None, max_length=60)  # private events
+    host_updates: bool = False  # opt in to texts/emails from this venue
 
 
 class RequestOut(BaseModel):
@@ -300,25 +305,42 @@ async def join_event(eid: str, body: JoinIn, user: UserDep):
         raise HTTPException(400, f"Max {limit} spots per guest (you + {limit - 1})")
     if await db.tickets.find_one({"event_id": eid, "user_id": user["id"]}, {"_id": 1}):
         raise HTTPException(400, "You're already on the guest list — see your ticket in Profile")
+    from routes.sales import finalize_ticket, prepare_purchase, priced_event  # noqa: E402
+
     approved = await approved_request(eid, user["id"])
-    if approved or (not ev.get("approval_required")
+    tiers_gone = False
+    if approved:
+        sale = approved.get("sale") or {}
+        priced = priced_event(ev, sale)
+    else:
+        try:
+            priced, extras = await prepare_purchase(ev, user, body.tier_id, body.discount_code, body.link_code,
+                                                    body.password, body.host_updates)
+            sale = extras.model_dump()
+        except HTTPException as exc:
+            if exc.status_code != 409:  # every ticket type is sold out → waitlist like a sold-out event
+                raise
+            priced, sale, tiers_gone = ev, {}, True
+    if approved or (not ev.get("approval_required") and not tiers_gone
                     and ev.get("tickets_sold", 0) + body.quantity <= ev.get("capacity", 10**6)):
         qty = approved["quantity"] if approved else body.quantity
-        if amount_due(ticket_price(ev, user, qty)[2], user) > 0:
+        if amount_due(ticket_price(priced, user, qty)[2], user) > 0:
             return JoinOut(result="payment_required")
-    sold_out = ev.get("tickets_sold", 0) + body.quantity > ev.get("capacity", 10**6)
+    sold_out = tiers_gone or ev.get("tickets_sold", 0) + body.quantity > ev.get("capacity", 10**6)
     if approved:
-        ticket = await issue_ticket(ev, user, approved["quantity"], approved.get("promoter_code"), override=True)
+        ticket = await issue_ticket(priced, user, approved["quantity"], approved.get("promoter_code"), override=True)
         await db.event_requests.update_one({"id": approved["id"]}, {"$set": {"ticket_issued": True}})
+        await finalize_ticket(ticket.id, ev, user, approved["quantity"], sale, approved.get("promoter_code"))
         return JoinOut(result="ticket", ticket=ticket)
     if not ev.get("approval_required") and not sold_out:
         try:
-            ticket = await issue_ticket(ev, user, body.quantity, body.promoter_code)
+            ticket = await issue_ticket(priced, user, body.quantity, body.promoter_code)
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
             sold_out = True
         else:
+            await finalize_ticket(ticket.id, ev, user, body.quantity, sale, body.promoter_code)
             # a waitlisted guest who grabbed an opened spot: close their request so it can't issue a 2nd ticket
             await db.event_requests.update_many({"event_id": eid, "user_id": user["id"], "status": "pending"},
                                                 {"$set": {"status": "approved", "ticket_issued": True, "decided_at": _now()}})
@@ -331,6 +353,7 @@ async def join_event(eid: str, body: JoinIn, user: UserDep):
         "user_name": user["full_name"], "user_level": user_level(user), "quantity": body.quantity,
         "kind": "waitlist" if sold_out else "approval", "status": "pending", "note": body.note or "",
         "promoter_code": (body.promoter_code or "").strip().upper() or None, "created_at": _now(),
+        "sale": sale,  # ticket type, discount code and link, used when the host approves
     }
     await db.event_requests.insert_one(doc)
     doc.pop("_id", None)

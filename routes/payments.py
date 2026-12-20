@@ -59,6 +59,11 @@ class CheckoutIn(BaseModel):
     recipient_email: Optional[EmailStr] = None  # gift
     note: Optional[str] = Field(default=None, max_length=200)  # gift message
     request_id: Optional[str] = None  # security deposit
+    tier_id: Optional[str] = None  # ticket type
+    discount_code: Optional[str] = Field(default=None, max_length=20)
+    link_code: Optional[str] = Field(default=None, max_length=20)
+    password: Optional[str] = Field(default=None, max_length=60)
+    host_updates: bool = False
 
 
 class CheckoutOut(BaseModel):
@@ -94,6 +99,14 @@ async def _quote(body: CheckoutIn, user: dict) -> dict:
         approved = await approved_request(ev["id"], user["id"])
         qty = approved["quantity"] if approved else body.quantity
         code = approved.get("promoter_code") if approved else body.promoter_code
+        from routes.sales import prepare_purchase, priced_event  # noqa: E402
+
+        if approved:
+            sale = approved.get("sale") or {}
+        else:
+            sale = (await prepare_purchase(ev, user, body.tier_id, body.discount_code, body.link_code, body.password,
+                                           body.host_updates))[1].model_dump()
+        ev = priced_event(ev, sale)
         if not approved:
             if ev.get("approval_required"):
                 raise HTTPException(409, "This event needs host approval — request to join")
@@ -104,7 +117,7 @@ async def _quote(body: CheckoutIn, user: dict) -> dict:
         _, _, total = ticket_price(ev, user, qty)
         return {"total": total, "label": f"{qty} × {ev['title']}", "venue_id": ev["venue_id"],
                 "payload": {"event_id": ev["id"], "quantity": qty, "promoter_code": code,
-                            "request_id": approved["id"] if approved else None}}
+                            "request_id": approved["id"] if approved else None, "sale": sale}}
     if body.kind == "table":
         ev, table, fee = await quote_table(body.event_id or "", body.table_id or "", body.party_size, user)
         return {"total": round(table["min_spend"] + fee, 2), "label": f"Table {table['name']} · {ev['title']}",
@@ -175,8 +188,11 @@ async def _fulfil(tx: dict, payment_session: Optional[str]) -> str:
         if await db.tickets.find_one({"event_id": ev["id"], "user_id": user["id"]}, {"_id": 1}):
             raise HTTPException(409, "You already had a ticket for this event")
         # approved guests always get their spot; everyone else is capacity-checked (no overselling)
-        t = await issue_ticket(ev, user, p["quantity"], p.get("promoter_code"), override=bool(p.get("request_id")),
-                               credit_used=tx["credit_used"], payment_session=payment_session)
+        from routes.sales import finalize_ticket, priced_event  # noqa: E402
+
+        t = await issue_ticket(priced_event(ev, p.get("sale")), user, p["quantity"], p.get("promoter_code"),
+                               override=bool(p.get("request_id")), credit_used=tx["credit_used"], payment_session=payment_session)
+        await finalize_ticket(t.id, ev, user, p["quantity"], p.get("sale"), p.get("promoter_code"))
         if p.get("request_id"):
             await db.event_requests.update_one({"id": p["request_id"]}, {"$set": {"ticket_issued": True}})
         return t.id

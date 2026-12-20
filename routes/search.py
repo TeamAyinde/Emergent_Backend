@@ -65,7 +65,7 @@ async def search(q: str = Query(default="", max_length=80), where: str = Query(d
                                                  "image_url": 1, "rating": 1, "health_grade": 1, "plan_badge": 1, "plan_rank": 1, "cuisine": 1}) \
             .sort([("plan_rank", -1), ("rating", -1)]).to_list(40)
     if type in ("all", "events"):
-        ef: dict = {"date": {"$gte": datetime.now(timezone.utc)}, "venue_id": {"$nin": hidden}, "status": {"$nin": ["cancelled", "draft"]}}
+        ef: dict = {"date": {"$gte": datetime.now(timezone.utc)}, "venue_id": {"$nin": hidden}, "status": {"$nin": ["cancelled", "draft"]}, "password_hash": {"$in": [None, ""]}}
         if loc:
             ids = await db.venues.distinct("id", vfilt)
             ef["venue_id"] = {"$in": ids, "$nin": hidden}

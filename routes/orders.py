@@ -164,6 +164,11 @@ async def do_cancel(kind: str, rid: str, by_user_id: str) -> CancelQuote:
         await db.events.update_one({"id": rec["event_id"]}, {"$inc": {"tickets_sold": -int(rec.get("quantity", 1))}})
         if refunded_money and rec.get("promoter_id") and rec.get("promoter_earning"):
             await db.users.update_one({"id": rec["promoter_id"]}, {"$inc": {"wallet_balance": -rec["promoter_earning"]}})
+        from routes.sales import release_tier, reverse_kickback  # noqa: E402
+
+        await release_tier(rec)
+        if refunded_money:
+            await reverse_kickback(rec)
     # the venue is no longer owed its share of a refunded order
     if refunded_money:
         owed = await db.venue_payables.find_one({"record_id": rid, "status": "owed", "amount": {"$gt": 0}}, {"_id": 0})

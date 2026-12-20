@@ -215,6 +215,46 @@ class VenueOut(BaseModel):
         return data
 
 
+def _tier_open(t: dict, now: datetime) -> tuple[bool, str]:
+    """(on sale, why not)."""
+    if t.get("hidden"):
+        return False, "Hidden"
+    q = t.get("quantity")
+    if q is not None and t.get("sold", 0) >= q:
+        return False, "Sold out"
+    ends = t.get("ends_at")
+    if ends and (ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)) <= now:
+        return False, "Sales ended"
+    return True, ""
+
+
+def tier_states(ev: dict) -> list:
+    """Every ticket type with its live state. A tier set to open after the one above stays closed until that one
+    sells out or ends (early bird → general → at the door)."""
+    now = datetime.now(timezone.utc)
+    out, prev_open = [], False
+    for t in sorted(ev.get("tiers") or [], key=lambda x: x.get("order", 0)):
+        ok, why = _tier_open(t, now)
+        if ok and t.get("after_previous") and prev_open:
+            ok, why = False, "Opens when the tier above sells out"
+        out.append({**t, "on_sale": ok, "note": why})
+        if not t.get("hidden"):
+            prev_open = ok
+    return out
+
+
+def public_tiers(ev: dict) -> list:
+    out = []
+    for t in tier_states(ev):
+        if t.get("hidden"):
+            continue
+        q = t.get("quantity")
+        out.append({"id": t["id"], "name": t["name"], "price": t["price"], "on_sale": t["on_sale"], "note": t["note"],
+                    "left": None if q is None else max(0, q - t.get("sold", 0)),
+                    "ends_at": t.get("ends_at").isoformat() if isinstance(t.get("ends_at"), datetime) else t.get("ends_at")})
+    return out
+
+
 class EventOut(BaseModel):
     plan_rank: Optional[int] = None
     id: str
@@ -240,6 +280,17 @@ class EventOut(BaseModel):
     doors_at: Optional[datetime] = None  # `date` is the start time
     ends_at: Optional[datetime] = None
     series_id: Optional[str] = None  # weekly party
+    tiers: List[dict] = []  # ticket types on sale (public view: id, name, price, left, on_sale, note)
+    kickback_pct: Optional[float] = None  # guests earn this % of each ticket sold through their link
+    private: bool = False  # hidden from feeds; the page needs the password
+    locked: bool = False  # private and this viewer hasn't entered the password
+
+    @model_validator(mode="before")
+    @classmethod
+    def _public_view(cls, data):
+        if isinstance(data, dict):
+            data = {**data, "tiers": public_tiers(data), "private": bool(data.get("password_hash"))}
+        return data
 
 
 class EventCreate(BaseModel):
@@ -284,6 +335,8 @@ class TicketOut(BaseModel):
     status: str = "confirmed"  # confirmed | cancelled | refunded
     ladies_free: bool = False
     guest_woman: Optional[bool] = None  # filled at the door check-in: the guest registered as a woman (check ID)
+    tier_name: Optional[str] = None  # ticket type (Early bird, VIP…)
+    comp: bool = False  # free guest added by the host
 
 
 class ReservationIn(BaseModel):
@@ -811,6 +864,7 @@ async def list_events(city: Optional[str] = None, upcoming: bool = True):
         filt["city"] = city
     if upcoming:
         filt["date"] = {"$gte": datetime.now(timezone.utc)}
+    filt["password_hash"] = {"$in": [None, ""]}  # private events never show in feeds
     from routes.business import hidden_venue_ids  # noqa: E402
 
     hidden = await hidden_venue_ids()
@@ -829,12 +883,48 @@ async def list_events(city: Optional[str] = None, upcoming: bool = True):
     return sorted(events, key=lambda e: (not e.spotlight, not e.featured, -(e.plan_rank or 0)))
 
 
+async def maybe_current_user(
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(security)],
+) -> Optional[dict]:
+    try:
+        return await current_user(credentials)
+    except HTTPException:
+        return None
+
+
+def password_hash(event_id: str, password: str) -> str:
+    import hashlib  # noqa: E402
+
+    return hashlib.sha256(f"{event_id}:{password.strip()}".encode()).hexdigest()
+
+
+async def can_see_private(e: dict, user: Optional[dict], password: Optional[str]) -> bool:
+    """Private event: the host, admins, guests who already have a ticket or the right password."""
+    if not e.get("password_hash"):
+        return True
+    if password and password_hash(e["id"], password) == e["password_hash"]:
+        return True
+    if not user:
+        return False
+    if user["role"] == "admin" or e.get("created_by") == user["id"]:
+        return True
+    if await db.tickets.find_one({"event_id": e["id"], "user_id": user["id"]}, {"_id": 1}):
+        return True
+    v = await db.venues.find_one({"id": e.get("venue_id")}, {"_id": 0, "owner_id": 1})
+    return bool(v and v.get("owner_id") == user["id"])
+
+
 @api.get("/events/{event_id}", response_model=EventOut)
-async def get_event(event_id: str):
+async def get_event(event_id: str, pw: Optional[str] = None,
+                    user: Annotated[Optional[dict], Depends(maybe_current_user)] = None):
     e = await db.events.find_one({"id": event_id}, {"_id": 0})
     if not e:
         raise HTTPException(404, "Event not found")
-    return EventOut(**{**e, "spotlight": _is_featured({"featured_until": e.get("spotlight_until")})})
+    out = EventOut(**{**e, "spotlight": _is_featured({"featured_until": e.get("spotlight_until")})})
+    if not await can_see_private(e, user, pw):
+        # the lock screen shows only the title, venue and date
+        out = out.model_copy(update={"locked": True, "description": "", "tiers": [], "tags": [], "image_url": e["image_url"]})
+    return out
 
 
 @api.post("/events", response_model=EventOut, status_code=201)
@@ -1299,10 +1389,12 @@ app.include_router(search_router)
 from routes.saves import router as saves_router  # noqa: E402
 from routes.orders import router as orders_router  # noqa: E402
 from routes.listings import router as listings_router  # noqa: E402
+from routes.sales import ensure_sales_indexes, router as sales_router  # noqa: E402
 
 app.include_router(saves_router)
 app.include_router(orders_router)
 app.include_router(listings_router)
+app.include_router(sales_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1319,6 +1411,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 async def _startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     app.state.feature_index_task = asyncio.create_task(ensure_feature_indexes())
+    app.state.sales_index_task = asyncio.create_task(ensure_sales_indexes())
     app.state.dinner_index_task = asyncio.ensure_future(db.dinners.create_index(
         "active_key", unique=True, partialFilterExpression={"active_key": {"$type": "string"}}, name="one_active_dinner"))
     app.state.waitlist_index_task = asyncio.ensure_future(db.dinner_waitlist.create_index(

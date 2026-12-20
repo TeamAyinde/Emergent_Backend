@@ -314,20 +314,36 @@ async def email_invites(eid: str, body: InviteIn, user: UserDep):
 
 
 @router.get("/invite/{eid}", response_class=HTMLResponse)
-async def invite_page(eid: str, code: Optional[str] = None):
-    """Public share page (link previews in WhatsApp/iMessage). `code` = promoter code carried into the app."""
+async def invite_page(eid: str, code: Optional[str] = None, src: Optional[str] = None):
+    """Public share page (link previews in WhatsApp/iMessage). `code` = promoter/kickback code, `src` = host tracking
+    link; both are carried into the app. Private events show only the title, venue and date."""
+    import os  # noqa: E402
+    from urllib.parse import urlencode  # noqa: E402
+    from server import APP_SCHEME  # noqa: E402
+
     ev = await db.events.find_one({"id": eid}, {"_id": 0})
     if not ev:
         raise HTTPException(404, "Event not found")
     t, img = escape(ev["title"]), escape(ev.get("image_url", ""))
+    private = bool(ev.get("password_hash"))
     going = await db.rsvps.count_documents({"event_id": eid, "status": "going"})
     code_clean = "".join(ch for ch in (code or "").upper() if ch.isalnum())[:16]
+    src_clean = "".join(ch for ch in (src or "").lower() if ch.isalnum())[:20]
     if code_clean:  # promoter link stats: count opens per code + event
         try:
             await db.promoter_links.update_one({"code": code_clean, "event_id": eid},
                                                {"$inc": {"opens": 1}, "$set": {"last_open": datetime.now(timezone.utc)}}, upsert=True)
         except DuplicateKeyError:  # two first-opens raced: count this one on the row the other created
             await db.promoter_links.update_one({"code": code_clean, "event_id": eid}, {"$inc": {"opens": 1}})
+    if src_clean:  # host tracking link (Instagram, flyers…)
+        await db.track_links.update_one({"code": src_clean, "event_id": eid}, {"$inc": {"clicks": 1}})
+    q = urlencode({k: v for k, v in (("code", code_clean), ("src", src_clean)) if v})
+    app_link = f"{APP_SCHEME}://event/{escape(eid)}" + (f"?{q}" if q else "")
+    web = os.environ.get("WEB_APP_URL", "https://emergentapp.netlify.app").rstrip("/")
+    web_link = f"{escape(web)}/event/{escape(eid)}" + (f"?{q}" if q else "")
+    details = ("<p>🔒 Private event — you'll need the password from the host.</p>" if private else
+               f"<p>{going} going · from ${ev.get('price', 0):,.0f}</p><p>{escape(ev.get('description', ''))}</p>")
+    btn = "display:inline-block;padding:14px 22px;border-radius:999px;font-weight:bold;text-decoration:none;margin:4px 8px 4px 0"
     return HTMLResponse(
         f"<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>{t}</title>"
         f"<meta property='og:title' content='{t}'><meta property='og:image' content='{img}'>"
@@ -335,12 +351,11 @@ async def invite_page(eid: str, code: Optional[str] = None):
         "<body style='margin:0;background:#0b0b0d;color:#eee;font-family:Arial,sans-serif'>"
         f"<img src='{img}' style='width:100%;max-height:320px;object-fit:cover'><div style='padding:20px'><h1 style='color:#d4af37'>{t}</h1>"
         f"<p>{escape(ev.get('venue_name', ''))} · {escape(ev.get('city', ''))}<br>{ev['date']:%A %B %d, %I:%M %p}</p>"
-        f"<p>{going} going · from ${ev.get('price', 0):,.0f}</p><p>{escape(ev.get('description', ''))}</p>"
-        + (f"<p>Promoter code <strong style='color:#d4af37'>{escape(code_clean)}</strong> is applied when you open the event in the app.</p>" if code_clean else "")
-        + f"<p><a href='frontend://event/{escape(eid)}{('?code=' + escape(code_clean)) if code_clean else ''}' "
-        "style='display:inline-block;padding:14px 22px;border-radius:999px;background:#d4af37;color:#1a0a00;font-weight:bold;text-decoration:none'>"
-        "Open in Nocturne</a></p>"
-        "<p><strong>Open the Nocturne app to RSVP, get tickets or join the guest list.</strong></p></div></body></html>")
+        + details
+        + (f"<p>Code <strong style='color:#d4af37'>{escape(code_clean)}</strong> is applied when you open the event.</p>" if code_clean else "")
+        + f"<p><a href='{app_link}' style='{btn};background:#d4af37;color:#1a0a00'>Open in the app</a>"
+        f"<a href='{web_link}' style='{btn};border:1px solid #d4af37;color:#d4af37'>Get tickets on the web</a></p>"
+        "</div></body></html>")
 
 
 # ---------- Private security quotes ----------
