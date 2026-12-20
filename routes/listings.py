@@ -11,13 +11,14 @@ import csv
 import io
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from server import current_user, db, require_roles
+from routes.social import maybe_user
 
 router = APIRouter(prefix="/api")
 UserDep = Annotated[dict, Depends(current_user)]
@@ -82,7 +83,12 @@ ALIASES = {
     "website": ["website", "web", "url", "site", "link"],
     "image_url": ["image", "image url", "photo", "photo url", "picture", "img"],
     "description": ["description", "about", "notes", "summary"],
-    "instagram": ["instagram", "ig"],
+    "country": ["country"],
+    "price_range": ["price", "price range", "price level", "cost"],
+    "cuisine": ["cuisine", "food", "food type"],
+    "happy_hours": ["happy hour", "happy hours"],
+    "gallery": ["photos", "more photos", "gallery", "extra photos", "images"],
+    "health_grade": ["health grade", "grade", "inspection grade"],
 }
 
 
@@ -161,6 +167,20 @@ async def import_listings(body: ImportIn, _: AdminDep):
             "listing": True,
         }
         desc = r.get("description") or f"{name} — {category.lower()} in {city}."
+        price = r.get("price_range", "").strip()
+        if price.isdigit():  # "3" → "$$$"
+            price = "$" * max(1, min(4, int(price)))
+        if price and not re.fullmatch(r"\${1,4}", price):
+            price = ""
+        gallery = [u for u in re.split(r"[\s|,;]+", r.get("gallery", "")) if u.startswith("https://")][:12]
+        grade = r.get("health_grade", "").strip().upper()[:1]
+        fields.update({
+            "country": r.get("country") or None, "cuisine": (r.get("cuisine") or "")[:60] or None,
+            "happy_hours": (r.get("happy_hours") or "")[:200] or None,
+            # grades from the list still need an admin check before the A-grade restaurant board shows them
+            "health_grade": grade if grade in ("A", "B", "C") else None,
+            "grade_verified": False if grade in ("A", "B", "C") else None,
+        })
         existing = await db.venues.find_one({"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}, "city": city},
                                             {"_id": 0, "id": 1, "owner_id": 1, "image_url": 1, "description": 1})
         if existing:
@@ -172,12 +192,16 @@ async def import_listings(body: ImportIn, _: AdminDep):
                 upd["image_url"] = image
             if r.get("description"):
                 upd["description"] = desc
+            if price:
+                upd["price_range"] = price
+            if gallery:
+                upd["gallery"] = gallery
             await db.venues.update_one({"id": existing["id"]}, {"$set": upd})
             updated += 1
         else:
             await db.venues.insert_one({
                 "id": str(uuid.uuid4()), **fields, "image_url": image, "description": desc,
-                "rating": 0.0, "price_range": "$$", "min_level": "bronze", "owner_id": None, "gallery": [],
+                "rating": 0.0, "price_range": price or "$$", "min_level": "bronze", "owner_id": None, "gallery": gallery,
                 "created_at": now,
             })
             created += 1
@@ -254,6 +278,12 @@ async def decide_claim(cid: str, decision: str, _: AdminDep):
         await db.venue_claims.update_many({"venue_id": c["venue_id"], "status": "pending", "id": {"$ne": cid}}, {"$set": {"status": "rejected"}})
         push([c["user_id"]], f"{c['venue_name']} is yours", "Your page is approved — add photos, events and tables.",
              f"/venue/{c['venue_id']}", key=f"claim-ok-{cid}")
+        # tell everyone following the page it's bookable in the app now
+        fans = [f["user_id"] async for f in db.venue_follows.find({"venue_id": c["venue_id"]}, {"user_id": 1})
+                if f["user_id"] != c["user_id"]]
+        if fans:
+            push(fans, f"{c['venue_name']} is now on Nocturne", "Book tables and get on the guest list right in the app.",
+                 f"/venue/{c['venue_id']}", key=f"claim-fans-{cid}")
     else:
         if not await db.venue_claims.find_one({"venue_id": c["venue_id"], "status": "pending", "id": {"$ne": cid}}, {"_id": 1}):
             await db.venues.update_one({"id": c["venue_id"]}, {"$set": {"claim_pending": False}})
@@ -263,3 +293,81 @@ async def decide_claim(cid: str, decision: str, _: AdminDep):
                                                              "decided_at": datetime.now(timezone.utc)}})
     c["status"] = "approved" if decision == "approve" else "rejected"
     return ClaimOut(**c)
+
+
+# ---------- leads: taps on Call / Directions / Website / Email ----------
+
+TAP_KINDS = ("call", "directions", "website", "email")
+
+
+class TapIn(BaseModel):
+    kind: str
+
+
+@router.post("/venues/{vid}/tap", status_code=204)
+async def log_tap(vid: str, body: TapIn, user: Optional[dict] = Depends(maybe_user)):
+    """Counts the people Nocturne sends to a business. Each person counts once per venue, action and day."""
+    if body.kind not in TAP_KINDS:
+        raise HTTPException(400, "Unknown action")
+    if not await db.venues.find_one({"id": vid}, {"_id": 1}):
+        raise HTTPException(404, "Venue not found")
+    now = datetime.now(timezone.utc)
+    if user:
+        key = {"venue_id": vid, "kind": body.kind, "user_id": user["id"], "day": now.strftime("%Y-%m-%d")}
+        await db.venue_taps.update_one(key, {"$setOnInsert": {**key, "created_at": now}}, upsert=True)
+    else:
+        await db.venue_taps.insert_one({"venue_id": vid, "kind": body.kind, "user_id": None,
+                                        "day": now.strftime("%Y-%m-%d"), "created_at": now})
+
+
+class LeadRow(BaseModel):
+    venue_id: str
+    name: str
+    city: str = ""
+    category: str = ""
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    verified: bool = False
+    claim_pending: bool = False
+    calls: int = 0
+    directions: int = 0
+    website: int = 0
+    email_taps: int = 0
+    total: int = 0
+    people: int = 0
+
+
+class LeadsOut(BaseModel):
+    days: int
+    total: int
+    calls: int
+    venues: List[LeadRow]
+
+
+@router.get("/admin/leads", response_model=LeadsOut)
+async def leads(_: AdminDep, days: int = 30, unclaimed_only: bool = False):
+    """Per venue: how many people Nocturne sent them. Sales uses this to get businesses to claim their page."""
+    days = max(1, min(days, 365))
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    rows: dict = {}
+    async for r in db.venue_taps.aggregate([
+        {"$match": {"created_at": {"$gte": since}}},
+        {"$group": {"_id": {"v": "$venue_id", "k": "$kind"}, "n": {"$sum": 1}, "people": {"$addToSet": "$user_id"}}},
+    ]):
+        row = rows.setdefault(r["_id"]["v"], {"people": set()})
+        row[r["_id"]["k"]] = r["n"]
+        row["people"].update(p for p in r["people"] if p)
+    out = []
+    if rows:
+        async for v in db.venues.find({"id": {"$in": list(rows)}}, {"_id": 0, "id": 1, "name": 1, "city": 1, "category": 1,
+                                                                     "phone": 1, "email": 1, "owner_id": 1, "claim_pending": 1}):
+            if unclaimed_only and v.get("owner_id"):
+                continue
+            t = rows[v["id"]]
+            calls, dirs, web, mail = (t.get(k, 0) for k in TAP_KINDS)
+            out.append(LeadRow(venue_id=v["id"], name=v["name"], city=v.get("city", ""), category=v.get("category", ""),
+                               phone=v.get("phone"), email=v.get("email"), verified=bool(v.get("owner_id")),
+                               claim_pending=bool(v.get("claim_pending")), calls=calls, directions=dirs, website=web,
+                               email_taps=mail, total=calls + dirs + web + mail, people=len(t["people"])))
+    out.sort(key=lambda r: (-r.total, -r.calls, r.name))
+    return LeadsOut(days=days, total=sum(r.total for r in out), calls=sum(r.calls for r in out), venues=out[:500])

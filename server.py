@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, EmailStr, Field, ValidationError
+from pydantic import BaseModel, EmailStr, Field, ValidationError, model_validator
 from pymongo import ASCENDING, DESCENDING, IndexModel
 from starlette.middleware.cors import CORSMiddleware
 
@@ -205,6 +205,14 @@ class VenueOut(BaseModel):
     table_commission_pct: Optional[float] = None  # promoter share of tables (10–20%, default 10)
     listing: bool = False  # added by Nocturne from public info; the business hasn't claimed it yet if owner_id is empty
     claim_pending: bool = False
+    verified: bool = False  # the business runs this page on Nocturne (claimed or signed up) — bookable in the app
+
+    @model_validator(mode="before")
+    @classmethod
+    def _verified_from_owner(cls, data):
+        if isinstance(data, dict):
+            data = {**data, "verified": bool(data.get("owner_id"))}
+        return data
 
 
 class EventOut(BaseModel):
@@ -720,7 +728,7 @@ RESTAURANT_RX = "restaurant|eatery|bistro|grill|steakhouse|trattoria|brasserie|d
 
 @api.get("/venues", response_model=List[VenueOut])
 async def list_venues(city: Optional[str] = None, q: Optional[str] = None, section: Optional[str] = None,
-                      group: Optional[str] = None):
+                      group: Optional[str] = None, bookable: bool = False):
     filt: dict = {}
     if group:  # clubs | bars | restaurants | hotels | afterhours
         from routes.listings import group_categories  # noqa: E402
@@ -744,7 +752,7 @@ async def list_venues(city: Optional[str] = None, q: Optional[str] = None, secti
     venues = []
     for v in docs:
         try:
-            venues.append(VenueOut(**v, featured=_is_featured(v), **ratings.get(v["id"], {})))
+            venues.append(VenueOut(**v, featured=_is_featured(v), verified=bool(v.get("owner_id")), **ratings.get(v["id"], {})))
         except (ValidationError, TypeError):
             logging.getLogger(__name__).warning("skipping malformed venue %s", v.get("id"))  # one bad record never breaks the list
     if section == "restaurants":  # good reviews: 4.0+ from guests (or the listed rating before any reviews)
@@ -752,7 +760,10 @@ async def list_venues(city: Optional[str] = None, q: Optional[str] = None, secti
         venues = [v for v in venues if (v.guest_rating_count and (v.guest_rating or 0) >= 4.0)
                   or (not v.guest_rating_count and not v.owner_id and v.rating >= 4.0)]
     # boosted first, then by the rating guests actually see
-    return sorted(venues, key=lambda v: (not v.featured, -(v.plan_rank or 0), -(v.guest_rating or v.rating)))  # then higher business plans  # boosted venues first, stable by rating
+    if bookable:  # Explore "Bookable now": only venues run by the business itself
+        venues = [v for v in venues if v.verified]
+    # boosted first, then verified (bookable in the app), then higher business plans, then by the rating guests see
+    return sorted(venues, key=lambda v: (not v.featured, not v.verified, -(v.plan_rank or 0), -(v.guest_rating or v.rating)))
 
 
 @api.get("/venues/{venue_id}", response_model=VenueOut)
@@ -760,7 +771,8 @@ async def get_venue(venue_id: str):
     v = await db.venues.find_one({"id": venue_id}, {"_id": 0})
     if not v:
         raise HTTPException(404, "Venue not found")
-    return VenueOut(**v, featured=_is_featured(v), **(await venue_ratings([v["id"]])).get(v["id"], {}))
+    return VenueOut(**v, featured=_is_featured(v), verified=bool(v.get("owner_id")),
+                    **(await venue_ratings([v["id"]])).get(v["id"], {}))
 
 
 MIN_GUEST_RATINGS = 3
@@ -1318,6 +1330,7 @@ async def _startup():
         [("venue_id", 1), ("user_id", 1)], unique=True, partialFilterExpression={"used": False}, name="one_open_reward"))
     app.state.follow_index_task = asyncio.ensure_future(
         db.venue_follows.create_index([("venue_id", 1), ("user_id", 1)], unique=True, name="venue_follow"))
+    app.state.taps_index_task = asyncio.ensure_future(db.venue_taps.create_index("created_at", name="tap_time"))
     app.state.welcome_index_task = asyncio.ensure_future(
         db.venue_welcomes.create_index([("venue_id", 1), ("user_id", 1)], unique=True, name="venue_welcome"))
     app.state.gift_index_task = asyncio.ensure_future(db.gift_invites.create_index("code", unique=True, name="gift_code"))
