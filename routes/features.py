@@ -441,6 +441,7 @@ async def create_venue(body: VenueIn, user: HostDep):
 class HostEventOut(BaseModel):
     id: str
     title: str
+    venue_id: Optional[str] = None
     venue_name: str
     date: datetime
     price: float
@@ -466,7 +467,7 @@ async def host_events(user: HostDep):
             {"$match": {"event_id": e["id"], "checked_in": True}}, {"$group": {"_id": None, "n": {"$sum": "$quantity"}}},
         ]).to_list(1)
         out.append(HostEventOut(
-            id=e["id"], title=e["title"], venue_name=e["venue_name"], date=e["date"], price=e["price"],
+            id=e["id"], title=e["title"], venue_id=e.get("venue_id"), venue_name=e["venue_name"], date=e["date"], price=e["price"],
             tickets_sold=e.get("tickets_sold", 0), capacity=e.get("capacity", 200),
             approval_required=e.get("approval_required", False),
             pending_requests=await db.event_requests.count_documents({"event_id": e["id"], "status": "pending"}),
