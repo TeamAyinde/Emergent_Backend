@@ -50,6 +50,11 @@ class PartnerOut(BaseModel):
     country: Optional[str] = None
     accolade: Optional[str] = None  # e.g. "3 Michelin stars"
     menu: Optional[list] = None  # pickup menu [{id, name, price}] for bakeries/patisseries
+    listing: bool = False  # imported business, not booked through Nocturne yet: price on request, call or ask concierge
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    website: Optional[str] = None
+    address: Optional[str] = None
 
 
 class PartnerBookingIn(BaseModel):
@@ -157,6 +162,8 @@ async def request_partner_booking(body: PartnerBookingIn, user: UserDep):
     p = await db.partners.find_one({"id": body.partner_id, "retired": {"$ne": True}}, {"_id": 0})
     if not p:
         raise HTTPException(404, "Partner not found")
+    if p.get("listing") or not p.get("base_price"):
+        raise HTTPException(400, "This business doesn't take bookings in the app yet — call them or ask the concierge")
     d = body.date if body.date.tzinfo else body.date.replace(tzinfo=timezone.utc)
     if d < datetime.now(timezone.utc):
         raise HTTPException(400, "Date must be in the future")
@@ -485,3 +492,80 @@ async def change_level(body: UpgradeIn, user: UserDep):
         "amount": 0.0, "kind": "downgrade", "created_at": now,
     })
     return public_user(await db.users.find_one({"id": user["id"]}, {"_id": 0}))
+
+
+# ---------- Bulk import of Luxe businesses (paste a CSV/TSV, like the business-list import) ----------
+
+LUXE_CATEGORY = {  # spreadsheet category → (Luxe category, price unit)
+    "black car": ("black_car", "hour"), "chauffeur": ("black_car", "hour"), "car service": ("black_car", "hour"),
+    "limousine": ("limo", "hour"), "limo": ("limo", "hour"), "party bus": ("limo", "hour"),
+    "exotic car": ("exotic_car", "day"), "car rental": ("exotic_car", "day"),
+    "mansion": ("mansion", "night"), "villa": ("mansion", "night"), "estate": ("mansion", "night"),
+    "yacht": ("yacht", "hour"), "boat": ("yacht", "hour"),
+    "private jet": ("jet", "hour"), "jet": ("jet", "hour"), "helicopter": ("helicopter", "hour"),
+    "private chef": ("chef", "seat"), "chef": ("chef", "seat"), "catering": ("chef", "seat"),
+    "security": ("security", "hour"), "bodyguard": ("security", "hour"),
+}
+
+
+def _luxe_category(raw: str):
+    r = (raw or "").lower()
+    for key, val in LUXE_CATEGORY.items():
+        if key in r:
+            return val
+    return None
+
+
+class LuxeImportIn(BaseModel):
+    text: str = Field(min_length=5, max_length=2_000_000)
+
+
+class LuxeImportOut(BaseModel):
+    created: int
+    updated: int
+    skipped: List[str]
+
+
+@router.post("/admin/partners/import", response_model=LuxeImportOut)
+async def import_partners(body: LuxeImportIn, _: AdminDep):
+    """Paste rows with Name, Category, City (+ Phone, Email, Website, Image, Description, Address, State, Country).
+    Each becomes a Luxe listing: shown in Luxe with "price on request", Call and Ask concierge, until a price is set."""
+    from routes.listings import parse_rows  # noqa: E402
+
+    created = updated = 0
+    skipped: List[str] = []
+    for r in parse_rows(body.text):
+        name = r.get("name", "").strip()
+        cat = _luxe_category(r.get("category", ""))
+        if not name:
+            continue
+        if not cat:
+            skipped.append(f"{name}: category “{r.get('category', '')}” isn't a Luxe service")
+            continue
+        city = r.get("city", "").strip()
+        if not city:
+            skipped.append(f"{name}: no city")
+            continue
+        img = r.get("image_url", "").strip()
+        site = r.get("website", "").strip()
+        doc = {
+            "name": name[:80], "category": cat[0], "price_unit": cat[1], "city": city[:60],
+            "state": r.get("state", "").strip() or None, "country": r.get("country", "").strip() or None,
+            "image_url": img if img.startswith("https://") else "https://images.pexels.com/photos/3802510/pexels-photo-3802510.jpeg?auto=compress&cs=tinysrgb&w=1200",
+            "description": (r.get("description", "").strip() or f"{r.get('category', '').strip()} in {city}.")[:600],
+            "phone": r.get("phone", "").strip() or None, "email": r.get("email", "").strip().lower() or None,
+            "website": (site if not site or site.startswith("http") else f"https://{site}") or None,
+            "address": r.get("address", "").strip() or None, "listing": True,
+        }
+        old = await db.partners.find_one({"name": doc["name"], "city": doc["city"], "retired": {"$ne": True}}, {"_id": 0, "id": 1, "listing": 1})
+        if old:
+            if old.get("listing"):  # never overwrite a partner the team set up with prices
+                await db.partners.update_one({"id": old["id"]}, {"$set": doc})
+                updated += 1
+            else:
+                skipped.append(f"{name}: already a bookable partner")
+            continue
+        await db.partners.insert_one({"id": str(uuid.uuid4()), **doc, "base_price": 0.0, "public_price": 0.0, "rating": 0.0,
+                                      "min_level": "bronze", "kind": None, "created_at": datetime.now(timezone.utc)})
+        created += 1
+    return LuxeImportOut(created=created, updated=updated, skipped=skipped[:200])

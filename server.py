@@ -774,6 +774,17 @@ async def me(user: Annotated[dict, Depends(current_user)]):
     return public_user(user)
 
 
+@api.post("/auth/me/become-promoter", response_model=UserOut)
+async def become_promoter(user: Annotated[dict, Depends(current_user)]):
+    """A member turns their account into a promoter account (keeps their membership, code and history)."""
+    if user["role"] == "promoter":
+        return public_user(user)
+    if user["role"] != "guest":
+        raise HTTPException(400, "Business and admin accounts already have promoter tools")
+    await db.users.update_one({"id": user["id"]}, {"$set": {"role": "promoter", "promoter_since": datetime.now(timezone.utc)}})
+    return public_user(await db.users.find_one({"id": user["id"]}, {"_id": 0}))
+
+
 # ---------- Venues ----------
 
 RESTAURANT_RX = "restaurant|eatery|bistro|grill|steakhouse|trattoria|brasserie|dining|sushi|kitchen"
