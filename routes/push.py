@@ -85,24 +85,35 @@ async def send_push(recipients: list[str], data: dict, idempotency_key: Optional
                 await db.push_tokens.delete_one({"token": tok})
 
 
-def notify(user_ids, title: str, message: str, url: str = "", key: Optional[str] = None, kind: str = "updates") -> None:
-    """Fire-and-forget push; `user_ids` may be a list or an awaitable that resolves to one (looked up off the
-    request path). Members who switched `kind` off are skipped. A failed push never blocks the action."""
+def notify(user_ids, title: str, message: str, url: str = "", key: Optional[str] = None, kind: str = "updates",
+           email: bool = True) -> None:
+    """Fire-and-forget push, plus an email copy for members who want this category by email (email=False when the
+    caller already emails the same people). `user_ids` may be a list or an awaitable that resolves to one (looked up
+    off the request path). Members who switched `kind` off are skipped. A failed push or email never blocks the action."""
 
     async def runner():
         try:
             resolved = await user_ids if inspect.isawaitable(user_ids) else user_ids
             ids = list(dict.fromkeys(u for u in resolved if u))
+        except Exception as e:
+            logger.warning(f"Alert recipients failed (non-blocking): {e}")
+            return
+        try:
             muted = {u["id"] async for u in db.users.find({"id": {"$in": ids}, f"push_prefs.{kind}": False}, {"id": 1})}
-            ids = [u for u in ids if u not in muted]
-            if not ids:
-                return
-            data = {"title": title, "message": message}
-            if url:
-                data["action_url"] = url
-            await send_push(ids[:100], data, idempotency_key=key)
+            to_push = [u for u in ids if u not in muted]
+            if to_push:
+                data = {"title": title, "message": message}
+                if url:
+                    data["action_url"] = url
+                await send_push(to_push[:100], data, idempotency_key=key)
         except Exception as e:
             logger.warning(f"Push failed (non-blocking): {e}")
+        if email and ids:  # after the push, so a slow email never delays the phone alert
+            try:
+                from routes.alert_email import email_alerts  # late import: alert_email imports server, which imports us
+                await email_alerts(ids[:500], title, message, url, key, kind)
+            except Exception as e:
+                logger.warning(f"Alert email failed (non-blocking): {e}")
 
     task = asyncio.create_task(runner())
     _tasks.add(task)

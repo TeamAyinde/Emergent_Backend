@@ -1402,12 +1402,14 @@ from routes.orders import router as orders_router  # noqa: E402
 from routes.listings import router as listings_router  # noqa: E402
 from routes.sales import ensure_sales_indexes, router as sales_router  # noqa: E402
 from routes.hospitality import ensure_hospitality_indexes, router as hospitality_router  # noqa: E402
+from routes.alert_email import ensure_alert_email_indexes, router as alert_email_router  # noqa: E402
 
 app.include_router(saves_router)
 app.include_router(orders_router)
 app.include_router(listings_router)
 app.include_router(sales_router)
 app.include_router(hospitality_router)
+app.include_router(alert_email_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1426,6 +1428,7 @@ async def _startup():
     app.state.feature_index_task = asyncio.create_task(ensure_feature_indexes())
     app.state.sales_index_task = asyncio.create_task(ensure_sales_indexes())
     app.state.hospitality_index_task = asyncio.create_task(ensure_hospitality_indexes())
+    app.state.alert_email_index_task = asyncio.create_task(ensure_alert_email_indexes())
     app.state.dinner_index_task = asyncio.ensure_future(db.dinners.create_index(
         "active_key", unique=True, partialFilterExpression={"active_key": {"$type": "string"}}, name="one_active_dinner"))
     app.state.waitlist_index_task = asyncio.ensure_future(db.dinner_waitlist.create_index(

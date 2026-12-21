@@ -676,7 +676,7 @@ async def send_blast(body: BlastIn, user: HostDep):
     url = f"/event/{body.event_id}" if body.event_id else f"/venue/{v['id']}"
     bid = str(uuid.uuid4())
     for i in range(0, len(people), 100):  # push goes out 100 at a time
-        notify(people[i:i + 100], f"{v['name']}: {body.title}", body.message, url, key=f"blast-{bid}-{i}", kind="updates")
+        notify(people[i:i + 100], f"{v['name']}: {body.title}", body.message, url, key=f"blast-{bid}-{i}", kind="updates", email=False)
     if emails:
         from routes.notify import _wrap, background  # noqa: E402
         from services.emailer import send_email  # noqa: E402

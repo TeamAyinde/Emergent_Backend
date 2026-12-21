@@ -98,7 +98,7 @@ def _is_test_address(addr: str) -> bool:
     return a.endswith("@nocturne.app") or a.startswith("test_") or a.endswith(".test") or a.endswith("@example.com")
 
 
-async def send_email(*, to: str, subject: str, html: str) -> str:
+async def send_email(*, to: str, subject: str, html: str, headers: dict | None = None) -> str:
     """Sends one email; raises RuntimeError with a short reason on failure."""
     _assert_safe_email(subject, html)
     if _is_test_address(to):
@@ -112,6 +112,8 @@ async def send_email(*, to: str, subject: str, html: str) -> str:
     payload = {"from": f"{EMAIL_FROM_NAME} <{EMAIL_FROM}>", "to": [to], "subject": subject, "html": html}
     if EMAIL_REPLY_TO:
         payload["reply_to"] = EMAIL_REPLY_TO
+    if headers:
+        payload["headers"] = headers
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.post(RESEND_URL, headers={"Authorization": f"Bearer {EMAIL_KEY}"}, json=payload)
