@@ -106,7 +106,9 @@ async def send_email(*, to: str, subject: str, html: str) -> str:
         return "skipped-test-address"
     if not EMAIL_KEY or not EMAIL_FROM:
         logger.warning("Email not configured (RESEND_API_KEY / EMAIL_FROM) — skipping email to %s", to)
-        raise RuntimeError("Email is temporarily unavailable")
+        err = RuntimeError("Email is temporarily unavailable")
+        err.provider_reason = "RESEND_API_KEY or EMAIL_FROM is not set on the server"
+        raise err
     payload = {"from": f"{EMAIL_FROM_NAME} <{EMAIL_FROM}>", "to": [to], "subject": subject, "html": html}
     if EMAIL_REPLY_TO:
         payload["reply_to"] = EMAIL_REPLY_TO
@@ -120,7 +122,13 @@ async def send_email(*, to: str, subject: str, html: str) -> str:
             logger.warning("Email rate-limited: %s", e.response.text[:300])
             raise RuntimeError("Email is temporarily unavailable")
         logger.error("Email send failed: %s %s", e.response.status_code, e.response.text[:300])
-        raise RuntimeError("Failed to send email")
+        try:
+            why = e.response.json().get("message") or ""
+        except Exception:
+            why = ""
+        err = RuntimeError("Failed to send email")
+        err.provider_reason = f"Resend {e.response.status_code}: {why}".strip()  # shown only to admins (email test)
+        raise err
     except Exception as e:  # network etc.
         logger.error("Email send error: %s", e)
         raise RuntimeError("Failed to send email")

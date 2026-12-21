@@ -11,7 +11,7 @@ from pydantic import BaseModel, EmailStr, Field, HttpUrl
 
 from routes.features import HostDep, _own_event
 from routes.push import notify
-from server import current_user, db
+from server import current_user, db, require_roles
 
 router = APIRouter(prefix="/api")
 UserDep = Annotated[dict, Depends(current_user)]
@@ -289,7 +289,6 @@ class InviteIn(BaseModel):
 @router.post("/events/{eid}/invite")
 async def email_invites(eid: str, body: InviteIn, user: UserDep):
     """Any member can invite friends by email; hosts can invite their whole list (50 per send)."""
-    from routes.notify import background  # noqa: E402
     from services.emailer import send_email  # noqa: E402
 
     ev = await db.events.find_one({"id": eid}, {"_id": 0})
@@ -299,18 +298,42 @@ async def email_invites(eid: str, body: InviteIn, user: UserDep):
     sent = await db.invites.count_documents({"by": user["id"], "day": day})
     if sent + len(set(e.lower() for e in body.emails)) > 100:
         raise HTTPException(429, "Daily invite limit reached (100). Share the link instead — it's free and unlimited.")
-    origin = ((await db.settings.find_one({"_id": "public_origin"})) or {}).get("url", "")
+    import asyncio  # noqa: E402
+    import os  # noqa: E402
+
+    origin = ((await db.settings.find_one({"_id": "public_origin"})) or {}).get("url", "") or os.environ.get("PUBLIC_API_URL", "")
     link = f"{origin.rstrip('/')}/api/invite/{eid}" if origin.startswith("https://") else ""
+    if link and user.get("referral_code"):
+        link += f"?code={user['referral_code']}"
     note = f"<p style='font-style:italic'>“{escape(body.note)}”</p>" if body.note else ""
     btn = f"<p><a href='{link}' style='display:inline-block;padding:12px 20px;background:#d4af37;color:#111;border-radius:999px;text-decoration:none;font-weight:bold'>View & RSVP</a></p>" if link else ""
     html = (f"<div style='font-family:Arial,sans-serif;padding:24px'><h2>{escape(user.get('full_name') or 'A friend')} invited you</h2>"
             f"<p><strong>{escape(ev['title'])}</strong> · {escape(ev.get('venue_name', ''))} · {ev['date']:%a %b %d, %I:%M %p}</p>{note}{btn}"
             "<p style='color:#888;font-size:12px'>Download Nocturne to RSVP and get on the list.</p></div>")
     unique = list(dict.fromkeys(str(x).lower() for x in body.emails))
-    for e in unique:
+    # send now (not in the background) so the guest is told the truth if email isn't going out
+    results = await asyncio.gather(*(send_email(to=e, subject=f"You're invited: {ev['title']}", html=html) for e in unique),
+                                   return_exceptions=True)
+    ok = [e for e, r in zip(unique, results) if not isinstance(r, Exception)]
+    failed = [e for e, r in zip(unique, results) if isinstance(r, Exception)]
+    for e in ok:
         await db.invites.insert_one({"event_id": eid, "by": user["id"], "email": e, "day": day, "created_at": datetime.now(timezone.utc)})
-        background(send_email(to=e, subject=f"You're invited: {ev['title']}", html=html))
-    return {"sent": len(unique)}
+    if not ok:
+        raise HTTPException(502, "We couldn't send the email right now. Share the link instead (it works everywhere), and we'll fix email.")
+    return {"sent": len(ok), "failed": failed}
+
+
+@router.post("/admin/email-test")
+async def email_test(user: Annotated[dict, Depends(require_roles("admin"))]):
+    """Admin: send a test email to yourself and see the exact reason if it fails."""
+    from services.emailer import EMAIL_FROM, send_email  # noqa: E402
+
+    try:
+        await send_email(to=user["email"], subject="Nocturne email test ✓",
+                         html="<div style='font-family:Arial,sans-serif;padding:24px'><h2>Email works ✓</h2><p>Invites, bookings and blasts will reach guests.</p></div>")
+    except RuntimeError as e:
+        return {"ok": False, "to": user["email"], "from": EMAIL_FROM or "(not set)", "reason": getattr(e, "provider_reason", str(e))}
+    return {"ok": True, "to": user["email"], "from": EMAIL_FROM}
 
 
 @router.get("/invite/{eid}", response_class=HTMLResponse)
