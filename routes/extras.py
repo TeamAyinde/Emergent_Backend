@@ -496,7 +496,12 @@ async def change_level(body: UpgradeIn, user: UserDep):
 
 # ---------- Bulk import of Luxe businesses (paste a CSV/TSV, like the business-list import) ----------
 
-LUXE_CATEGORY = {  # spreadsheet category → (Luxe category, price unit)
+LUXE_CATEGORY = {  # spreadsheet category → (Luxe category, price unit[, Fine Cuisine kind])
+    "fine dining": ("fine_dining", "seat", "fine_dining"), "fine cuisine": ("fine_dining", "seat", "fine_dining"),
+    "luxe eatery": ("fine_dining", "seat", "fine_dining"), "omakase": ("fine_dining", "seat", "fine_dining"),
+    "patisserie": ("fine_dining", "seat", "patisserie"), "pastry": ("fine_dining", "seat", "patisserie"),
+    "pastries": ("fine_dining", "seat", "patisserie"), "bakery": ("fine_dining", "seat", "bakery"),
+    "bakeries": ("fine_dining", "seat", "bakery"), "dessert": ("fine_dining", "seat", "desserts"),
     "black car": ("black_car", "hour"), "chauffeur": ("black_car", "hour"), "car service": ("black_car", "hour"),
     "limousine": ("limo", "hour"), "limo": ("limo", "hour"), "party bus": ("limo", "hour"),
     "exotic car": ("exotic_car", "day"), "car rental": ("exotic_car", "day"),
@@ -556,6 +561,7 @@ async def import_partners(body: LuxeImportIn, _: AdminDep):
             "phone": r.get("phone", "").strip() or None, "email": r.get("email", "").strip().lower() or None,
             "website": (site if not site or site.startswith("http") else f"https://{site}") or None,
             "address": r.get("address", "").strip() or None, "listing": True,
+            "kind": cat[2] if len(cat) > 2 else None,
         }
         old = await db.partners.find_one({"name": doc["name"], "city": doc["city"], "retired": {"$ne": True}}, {"_id": 0, "id": 1, "listing": 1})
         if old:
@@ -566,6 +572,6 @@ async def import_partners(body: LuxeImportIn, _: AdminDep):
                 skipped.append(f"{name}: already a bookable partner")
             continue
         await db.partners.insert_one({"id": str(uuid.uuid4()), **doc, "base_price": 0.0, "public_price": 0.0, "rating": 0.0,
-                                      "min_level": "bronze", "kind": None, "created_at": datetime.now(timezone.utc)})
+                                      "min_level": "bronze", "created_at": datetime.now(timezone.utc)})
         created += 1
     return LuxeImportOut(created=created, updated=updated, skipped=skipped[:200])
