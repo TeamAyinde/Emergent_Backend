@@ -638,6 +638,31 @@ def _google_callback_url() -> str:
     return f"{PUBLIC_API_URL}/api/auth/google/callback"
 
 
+def _auth_page(title: str, text: str):
+    """A readable page instead of raw JSON when sign-in can't continue (the user sees this in their browser)."""
+    from html import escape
+
+    from fastapi.responses import HTMLResponse
+
+    web = os.environ.get("WEB_APP_URL", "https://emergentapp.netlify.app").rstrip("/")
+    return HTMLResponse(
+        '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<body style="margin:0;background:#08070C;color:#FAFAFA;font-family:Helvetica,Arial,sans-serif;display:flex;'
+        'min-height:100vh;align-items:center;justify-content:center"><div style="max-width:420px;padding:32px;text-align:center">'
+        '<div style="color:#E5A93C;font-weight:bold;letter-spacing:2px;font-size:12px">NOCTURNE</div>'
+        f'<h1 style="font-size:24px">{escape(title)}</h1><p style="color:#A6A3B3;line-height:1.5">{escape(text)}</p>'
+        f'<p><a style="color:#E5A93C" href="{escape(web)}/sign-in">Back to sign in</a></p></div></body>', status_code=400)
+
+
+async def _log_auth_error(reason: str, detail: str = "") -> None:
+    """Keeps the last Google sign-in failures so an admin can see why (Admin → Google sign-in check)."""
+    logging.getLogger("google_auth").warning("Google sign-in failed: %s %s", reason, detail[:300])
+    try:
+        await db.auth_errors.insert_one({"provider": "google", "reason": reason, "detail": detail[:500], "at": datetime.now(timezone.utc)})
+    except Exception:
+        pass
+
+
 @api.get("/auth/google/start", include_in_schema=False)
 async def google_start(redirect: str = Query(..., max_length=500)):
     """Step 1: send the user to Google's consent screen."""
@@ -645,10 +670,12 @@ async def google_start(redirect: str = Query(..., max_length=500)):
 
     from fastapi.responses import RedirectResponse
 
-    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
-        raise HTTPException(500, "Google sign-in is not configured")
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET or not PUBLIC_API_URL:
+        await _log_auth_error("not_configured", "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET or PUBLIC_API_URL is missing")
+        return _auth_page("Google sign-in isn't set up yet", "Please sign in with your email and password for now.")
     if not _redirect_allowed(redirect):
-        raise HTTPException(400, "Invalid redirect")
+        await _log_auth_error("redirect_not_allowed", f"{redirect} is not in CORS_ORIGINS or the app schemes")
+        return _auth_page("This sign-in link isn't allowed", "Open Nocturne from its official website or app and try again.")
     now = datetime.now(timezone.utc)
     state = jwt.encode(
         {"redirect": redirect, "iss": JWT_ISSUER, "iat": now, "exp": now + timedelta(minutes=10), "typ": "g-state"},
@@ -663,7 +690,8 @@ async def google_start(redirect: str = Query(..., max_length=500)):
 
 @api.get("/auth/google/callback", include_in_schema=False)
 async def google_callback(code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None):
-    """Step 2: Google sends the user back here; we hand the app a one-time session_id."""
+    """Step 2: Google sends the user back here; we hand the app a one-time session_id.
+    Failures go back to the app as google_error=<reason> so it can say what happened."""
     import httpx
     from fastapi.responses import RedirectResponse
 
@@ -673,27 +701,69 @@ async def google_callback(code: Optional[str] = None, state: Optional[str] = Non
         if st.get("typ") != "g-state" or not _redirect_allowed(redirect):
             raise ValueError
     except Exception:
-        raise HTTPException(400, "Sign-in link expired — please try again")
+        await _log_auth_error("state_expired")
+        return _auth_page("That sign-in took too long", "The Google sign-in link expired. Go back and tap Continue with Google again.")
     sep = "&" if "?" in redirect else "?"
+
+    def back(reason: str):
+        return RedirectResponse(f"{redirect}{sep}google_error={reason}", status_code=302)
+
     if error or not code:
-        return RedirectResponse(f"{redirect}{sep}google_error=1", status_code=302)
-    async with httpx.AsyncClient(timeout=15) as http:
-        tok = await http.post(GOOGLE_TOKEN_URL, data={
-            "code": code, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
-            "redirect_uri": _google_callback_url(), "grant_type": "authorization_code",
-        })
-        if tok.status_code != 200:
-            return RedirectResponse(f"{redirect}{sep}google_error=1", status_code=302)
-        info = await http.get(GOOGLE_USERINFO_URL, headers={"Authorization": f"Bearer {tok.json().get('access_token')}"})
+        await _log_auth_error("denied" if error == "access_denied" else "google_error", error or "no code")
+        return back("denied" if error == "access_denied" else "failed")
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            tok = await http.post(GOOGLE_TOKEN_URL, data={
+                "code": code, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": _google_callback_url(), "grant_type": "authorization_code",
+            })
+            if tok.status_code != 200:
+                # e.g. redirect_uri_mismatch, invalid_client (wrong secret), invalid_grant (code reused)
+                await _log_auth_error("token_exchange", tok.text)
+                return back("failed")
+            info = await http.get(GOOGLE_USERINFO_URL, headers={"Authorization": f"Bearer {tok.json().get('access_token')}"})
+    except httpx.HTTPError as e:
+        await _log_auth_error("network", str(e))
+        return back("failed")
     data = info.json() if info.status_code == 200 else {}
     if not data.get("email") or not data.get("email_verified"):
-        return RedirectResponse(f"{redirect}{sep}google_error=1", status_code=302)
+        await _log_auth_error("email_unverified", str(info.status_code))
+        return back("email")
     sid = uuid.uuid4().hex + uuid.uuid4().hex
     await db.oauth_sessions.insert_one({
         "_id": sid, "email": data["email"].lower(), "name": data.get("name"), "picture": data.get("picture"),
         "created_at": datetime.now(timezone.utc),
     })
     return RedirectResponse(f"{redirect}{sep}session_id={sid}", status_code=302)
+
+
+@api.get("/admin/google-check")
+async def google_check(user: dict = Depends(current_user)):
+    """Admin: is Google sign-in set up right, and why did recent attempts fail?"""
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Admins only")
+    web = os.environ.get("WEB_APP_URL", "https://emergentapp.netlify.app").rstrip("/")
+    problems = []
+    if not GOOGLE_CLIENT_ID:
+        problems.append("GOOGLE_CLIENT_ID is not set on the server.")
+    elif not GOOGLE_CLIENT_ID.endswith(".apps.googleusercontent.com"):
+        problems.append("GOOGLE_CLIENT_ID doesn't look like a Google web client ID (…apps.googleusercontent.com).")
+    if not GOOGLE_CLIENT_SECRET:
+        problems.append("GOOGLE_CLIENT_SECRET is not set on the server.")
+    if not PUBLIC_API_URL:
+        problems.append("PUBLIC_API_URL is not set, so Google can't send people back.")
+    elif not PUBLIC_API_URL.startswith("https://"):
+        problems.append("PUBLIC_API_URL must start with https://")
+    if web not in CORS_ORIGINS:
+        problems.append(f"{web} is not in CORS_ORIGINS, so the website can't use Google sign-in.")
+    recent = [{"reason": e["reason"], "detail": e.get("detail", ""), "at": e["at"]}
+              async for e in db.auth_errors.find({"provider": "google"}).sort("at", -1).limit(8)]
+    return {
+        "ok": not problems, "problems": problems,
+        "callback_url": f"{PUBLIC_API_URL}/api/auth/google/callback" if PUBLIC_API_URL else "",
+        "web_origin": web, "client_id_end": GOOGLE_CLIENT_ID[-28:] if GOOGLE_CLIENT_ID else "",
+        "recent_failures": recent,
+    }
 
 
 @api.post("/auth/session", response_model=TokenOut)
@@ -1429,6 +1499,8 @@ async def _startup():
     app.state.sales_index_task = asyncio.create_task(ensure_sales_indexes())
     app.state.hospitality_index_task = asyncio.create_task(ensure_hospitality_indexes())
     app.state.alert_email_index_task = asyncio.create_task(ensure_alert_email_indexes())
+    app.state.auth_error_index_task = asyncio.ensure_future(  # failed sign-in log keeps two weeks
+        db.auth_errors.create_index("at", expireAfterSeconds=14 * 86400, name="auth_err_ttl"))
     app.state.dinner_index_task = asyncio.ensure_future(db.dinners.create_index(
         "active_key", unique=True, partialFilterExpression={"active_key": {"$type": "string"}}, name="one_active_dinner"))
     app.state.waitlist_index_task = asyncio.ensure_future(db.dinner_waitlist.create_index(
