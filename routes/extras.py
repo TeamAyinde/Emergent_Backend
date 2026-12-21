@@ -10,7 +10,7 @@ from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pymongo import ASCENDING, DESCENDING
 
 from server import (
@@ -22,6 +22,15 @@ router = APIRouter(prefix="/api")
 
 PARTNER_CATEGORIES = {"hotel", "black_car", "limo", "mansion", "yacht", "jet", "helicopter", "exotic_car", "chef", "security", "fine_dining"}
 DINING_KINDS = {"fine_dining", "bakery", "desserts", "patisserie"}
+# Photo used when an imported Luxe row has none (a sports car — fine for cars, wrong for food).
+LUXE_DEFAULT_IMAGE = "https://images.pexels.com/photos/3802510/pexels-photo-3802510.jpeg?auto=compress&cs=tinysrgb&w=1200"
+# Fine Cuisine places without their own photo get one that matches what they sell.
+DINING_DEFAULT_IMAGE = {
+    "bakery": "https://images.pexels.com/photos/2000498/pexels-photo-2000498.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    "patisserie": "https://cdn.pixabay.com/photo/2019/03/21/14/31/dessert-4071142_640.jpg",
+    "desserts": "https://cdn.pixabay.com/photo/2013/11/28/04/15/cake-219595_1280.jpg",
+    "fine_dining": "https://images.pexels.com/photos/19456977/pexels-photo-19456977.jpeg?auto=compress&cs=tinysrgb&w=1200",
+}
 ARTICLE_CATEGORIES = {"nightlife", "travel", "luxury"}
 VENUE_FEE = 99.0
 AdminDep = Annotated[dict, Depends(require_roles("admin"))]
@@ -55,6 +64,13 @@ class PartnerOut(BaseModel):
     email: Optional[str] = None
     website: Optional[str] = None
     address: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _dining_photo(self):
+        # Rows imported before the food photos existed still carry the car photo: swap it on the way out.
+        if self.kind in DINING_DEFAULT_IMAGE and (not self.image_url or self.image_url == LUXE_DEFAULT_IMAGE):
+            self.image_url = DINING_DEFAULT_IMAGE[self.kind]
+        return self
 
 
 class PartnerBookingIn(BaseModel):
@@ -556,7 +572,7 @@ async def import_partners(body: LuxeImportIn, _: AdminDep):
         doc = {
             "name": name[:80], "category": cat[0], "price_unit": cat[1], "city": city[:60],
             "state": r.get("state", "").strip() or None, "country": r.get("country", "").strip() or None,
-            "image_url": img if img.startswith("https://") else "https://images.pexels.com/photos/3802510/pexels-photo-3802510.jpeg?auto=compress&cs=tinysrgb&w=1200",
+            "image_url": img if img.startswith("https://") else DINING_DEFAULT_IMAGE.get(cat[2] if len(cat) > 2 else "", LUXE_DEFAULT_IMAGE),
             "description": (r.get("description", "").strip() or f"{r.get('category', '').strip()} in {city}.")[:600],
             "phone": r.get("phone", "").strip() or None, "email": r.get("email", "").strip().lower() or None,
             "website": (site if not site or site.startswith("http") else f"https://{site}") or None,
