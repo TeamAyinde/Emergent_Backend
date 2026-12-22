@@ -148,6 +148,44 @@ class PushPrefsIn(BaseModel):
     table_offers: Optional[bool] = None
 
 
+PUSH_ERRORS = {
+    "InvalidCredentials": "Expo has no push key for this app yet: upload the Firebase FCM V1 key (Android) or let EAS create the Apple push key (iPhone) with `eas credentials`.",
+    "DeviceNotRegistered": "This phone is no longer registered. Open the app again and allow notifications.",
+    "MismatchSenderId": "The Firebase project doesn't match the app's google-services.json. Re-download it and rebuild.",
+}
+
+
+@router.post("/me/push/test")
+async def test_push(user: UserDep):
+    """Sends the member a test phone alert right away and reports exactly what Expo said."""
+    since = datetime.now(timezone.utc) - timedelta(hours=1)
+    if await db.push_tests.count_documents({"user_id": user["id"], "at": {"$gte": since}}) >= 5:
+        raise HTTPException(429, "You've sent a few test alerts already. Try again in an hour")
+    await db.push_tests.insert_one({"user_id": user["id"], "at": datetime.now(timezone.utc)})
+    devices = [t async for t in db.push_tokens.find({"user_id": user["id"]}, {"token": 1, "platform": 1})]
+    if not devices:
+        return {"ok": False, "devices": 0, "reason": "No phone is registered for alerts on this account yet. Install the Nocturne app "
+                "(App Store / Play Store / test build), sign in, and tap Allow when it asks about notifications."}
+    messages = [{"to": d["token"], "title": "Phone alerts are on 🔔", "body": "This is how Nocturne alerts will look on your lock screen.",
+                 "data": {"action_url": "/email-settings"}, "sound": "default"} for d in devices]
+    try:
+        resp = await _client.post(EXPO_PUSH_URL, json=messages)
+    except Exception as e:
+        return {"ok": False, "devices": len(devices), "reason": f"Couldn't reach Expo: {e}"}
+    if resp.status_code >= 400:
+        return {"ok": False, "devices": len(devices), "reason": f"Expo refused the request ({resp.status_code}): {resp.text[:200]}"}
+    problems = []
+    for d, ticket in zip(devices, resp.json().get("data", [])):
+        if ticket.get("status") == "error":
+            code = (ticket.get("details") or {}).get("error", "")
+            problems.append(f"{d.get('platform', 'phone')}: {PUSH_ERRORS.get(code, ticket.get('message', code))}")
+            if code == "DeviceNotRegistered":
+                await db.push_tokens.delete_one({"token": d["token"]})
+    if problems:
+        return {"ok": False, "devices": len(devices), "reason": " ".join(problems)}
+    return {"ok": True, "devices": len(devices), "reason": ""}
+
+
 @router.get("/me/push-prefs", response_model=PushPrefs)
 async def get_push_prefs(user: UserDep):
     p = user.get("push_prefs") or {}
